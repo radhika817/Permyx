@@ -1,6 +1,9 @@
-import { access } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import path from "node:path";
-import { parsePermyxConfigFile } from "@permyx/shared";
+import {
+  MAX_CONFIG_FILE_BYTES,
+  parsePermyxConfigFile,
+} from "@permyx/shared";
 import type { Command } from "commander";
 
 export interface ValidateConfigOptions {
@@ -16,27 +19,46 @@ export async function runConfigValidate(
 ): Promise<boolean> {
   const resolvedPath = path.resolve(process.cwd(), fileOption);
 
+  let fileStat;
   try {
-    await access(resolvedPath);
-  } catch {
+    fileStat = await stat(resolvedPath);
+  } catch (err) {
+    const code =
+      err instanceof Error && "code" in err ? String(err.code) : "STAT_ERROR";
+    if (code === "ENOENT") {
+      process.stderr.write(
+        `Error: Configuration file not found at '${resolvedPath}'.\n`,
+      );
+    } else if (code === "EACCES" || code === "EPERM") {
+      process.stderr.write(
+        `Error: Permission denied accessing '${resolvedPath}'.\n`,
+      );
+    } else {
+      process.stderr.write(
+        `Error: Unable to inspect configuration file '${resolvedPath}' (${code}).\n`,
+      );
+    }
+    process.exitCode = 1;
+    return false;
+  }
+
+  if (!fileStat.isFile()) {
     process.stderr.write(
-      `Error: Configuration file not found at '${resolvedPath}'.\n`,
+      `Error: Configuration path '${resolvedPath}' is not a regular file.\n`,
     );
     process.exitCode = 1;
     return false;
   }
 
-  let result;
-  try {
-    result = await parsePermyxConfigFile(resolvedPath);
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : "Unknown read error";
+  if (fileStat.size > MAX_CONFIG_FILE_BYTES) {
     process.stderr.write(
-      `Error: Unable to read configuration file '${resolvedPath}': ${reason}\n`,
+      `Error: Configuration file '${resolvedPath}' exceeds the maximum allowed size of 1 MiB (${MAX_CONFIG_FILE_BYTES} bytes).\n`,
     );
     process.exitCode = 1;
     return false;
   }
+
+  const result = await parsePermyxConfigFile(resolvedPath);
 
   if (!result.success) {
     process.stderr.write(
@@ -76,4 +98,3 @@ export function registerConfigCommand(program: Command): void {
       await runConfigValidate(options.file);
     });
 }
-

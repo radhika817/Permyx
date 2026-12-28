@@ -148,5 +148,51 @@ describe("@permyx/cli", () => {
       process.exitCode = prevExitCode;
     }
   });
+
+  it("rejects directory paths and oversized files in `permyx config validate`", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "permyx-cli-sec-"));
+    const oversizedPath = path.join(tmpDir, "oversized.yaml");
+    await writeFile(oversizedPath, "x".repeat(1_048_577), "utf8");
+
+    const program = createProgram();
+    const stderrSpy = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation(() => true);
+    const prevExitCode = process.exitCode;
+
+    try {
+      process.exitCode = undefined;
+      await program.parseAsync([
+        "node",
+        "permyx",
+        "config",
+        "validate",
+        "--file",
+        tmpDir,
+      ]);
+      expect(process.exitCode).toBe(1);
+
+      process.exitCode = undefined;
+      await program.parseAsync([
+        "node",
+        "permyx",
+        "config",
+        "validate",
+        "--file",
+        oversizedPath,
+      ]);
+      expect(process.exitCode).toBe(1);
+
+      const output = stderrSpy.mock.calls
+        .map((call) => String(call[0]))
+        .join("");
+      expect(output).toContain("not a regular file");
+      expect(output).toContain("exceeds the maximum allowed size");
+    } finally {
+      stderrSpy.mockRestore();
+      process.exitCode = prevExitCode;
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
 

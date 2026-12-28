@@ -21,6 +21,7 @@ export {
 } from "./schema.js";
 
 export {
+  MAX_CONFIG_FILE_BYTES,
   parsePermyxConfig,
   parsePermyxConfigFile,
   type ConfigParseResult,

@@ -19,8 +19,25 @@ export const httpMethodSchema = z.enum([
 ]);
 
 /**
- * Relative API path starting with `/` (rejects full URLs, protocol-relative URLs,
- * path traversal segments, and whitespace).
+ * HTTP token character class per RFC 9110 (tchar).
+ */
+const HTTP_TOKEN_REGEX = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/**
+ * Safe dot-separated property path (e.g. `token` or `data.accessToken`).
+ */
+const SAFE_DOT_PATH_REGEX = /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$/;
+
+const DANGEROUS_PATH_SEGMENTS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+/**
+ * Relative API path starting with `/` (rejects absolute URLs, protocol-relative URLs,
+ * backslashes, control characters, query strings, fragments, malformed percent-encoding,
+ * and raw or encoded path traversal).
  */
 export const relativePathSchema = z
   .string()
@@ -34,12 +51,58 @@ export const relativePathSchema = z
   .refine((val) => !val.includes("://"), {
     message: "Full URLs are not allowed; use a relative path",
   })
-  .refine((val) => !/\s/.test(val), {
-    message: "Path must not contain whitespace",
+  .refine((val) => !val.includes("\\"), {
+    message: "Backslashes ('\\') are not allowed in paths",
   })
-  .refine((val) => !val.split("/").includes(".."), {
-    message: "Path traversal segments ('..') are not allowed",
-  });
+  .refine((val) => !/[\x00-\x1f\x7f\s]/.test(val), {
+    message: "Path must not contain whitespace or control characters",
+  })
+  .refine((val) => !val.includes("?"), {
+    message: "Query strings ('?') are not allowed in configured endpoint paths",
+  })
+  .refine((val) => !val.includes("#"), {
+    message: "URL fragments ('#') are not allowed in paths",
+  })
+  .refine(
+    (val) => {
+      try {
+        decodeURIComponent(val);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    {
+      message: "Path contains malformed percent-encoding",
+    },
+  )
+  .refine(
+    (val) => {
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(val);
+      } catch {
+        return false;
+      }
+      if (decoded.includes("\\") || /[\x00-\x1f\x7f]/.test(decoded)) {
+        return false;
+      }
+      if (decoded.startsWith("//")) {
+        return false;
+      }
+      const rawSegments = val.split("/");
+      const decodedSegments = decoded.split("/");
+      return (
+        !rawSegments.includes("..") &&
+        !rawSegments.includes(".") &&
+        !decodedSegments.includes("..") &&
+        !decodedSegments.includes(".")
+      );
+    },
+    {
+      message: "Path traversal segments ('.', '..', or encoded variants) are not allowed",
+    },
+  );
 
 /**
  * Non-empty command string (treated strictly as inert configuration data).
@@ -103,9 +166,40 @@ export const payloadTemplateSchema = z
 export const tokenExtractionSchema = z
   .object({
     source: z.enum(["body", "header", "cookie"]),
-    path: z.string().trim().min(1, "Token extraction path must not be empty"),
-    headerName: z.string().trim().min(1).optional(),
-    scheme: z.string().trim().min(1).optional(),
+    path: z
+      .string()
+      .trim()
+      .min(1, "Token extraction path must not be empty")
+      .refine((val) => SAFE_DOT_PATH_REGEX.test(val), {
+        message:
+          "Token extraction path must consist of dot-separated property identifiers",
+      })
+      .refine(
+        (val) =>
+          val
+            .split(".")
+            .every((segment) => !DANGEROUS_PATH_SEGMENTS.has(segment)),
+        {
+          message:
+            "Token extraction path must not contain '__proto__', 'constructor', or 'prototype'",
+        },
+      ),
+    headerName: z
+      .string()
+      .trim()
+      .min(1, "headerName must not be empty")
+      .refine((val) => HTTP_TOKEN_REGEX.test(val), {
+        message: "headerName must be a valid HTTP header token",
+      })
+      .optional(),
+    scheme: z
+      .string()
+      .trim()
+      .min(1, "scheme must not be empty")
+      .refine((val) => HTTP_TOKEN_REGEX.test(val), {
+        message: "scheme must be a valid HTTP auth scheme token",
+      })
+      .optional(),
   })
   .strict();
 
