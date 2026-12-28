@@ -3,7 +3,7 @@
 
 services:
   fixture-db:
-    image: mongo:7
+    image: mongo:7.0.50
     restart: "no"
     user: "999:999"
     # MongoDB is intentionally NOT published to any host port.

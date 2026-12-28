@@ -81,8 +81,9 @@ describe("fixture Docker Compose network topology", () => {
       "infrastructure/docker/ingress/server.mjs",
     );
     const serverCode = await readFile(serverPath, "utf8");
-    expect(serverCode).toContain('const upstreamHost = "fixture-api"');
+    expect(serverCode).toContain('upstreamHost: "fixture-api"');
     expect(serverCode).toContain('server.on("connect"');
+    expect(serverCode).toContain('server.on("upgrade"');
     expect(serverCode).toContain('!req.url.startsWith("/")');
   });
 });
