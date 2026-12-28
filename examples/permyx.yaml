@@ -1,0 +1,70 @@
+# Example permyx.yaml for a fictional Express + Mongoose application.
+# All credentials below are non-secret fixture placeholders for isolated test runs only.
+
+schemaVersion: 1
+
+target:
+  name: acme-projects-api
+  version: 0.1.0
+  port: 3000
+
+setup:
+  installCommand: pnpm install --frozen-lockfile
+  startCommand: node dist/server.js
+
+healthCheck:
+  method: GET
+  path: /api/health
+  timeoutMs: 10000
+  expectedStatus: 200
+
+auth:
+  register:
+    method: POST
+    path: /api/auth/register
+    payloadTemplate:
+      name: "{{name}}"
+      email: "{{email}}"
+      password: "{{password}}"
+  login:
+    method: POST
+    path: /api/auth/login
+    payloadTemplate:
+      email: "{{email}}"
+      password: "{{password}}"
+    tokenExtraction:
+      source: body
+      path: token
+      headerName: Authorization
+      scheme: Bearer
+
+identities:
+  alice:
+    email: alice.fixture@example.test
+    password: fixture-alice-password-placeholder
+    name: Alice Fixture
+    role: member
+  bob:
+    email: bob.fixture@example.test
+    password: fixture-bob-password-placeholder
+    name: Bob Fixture
+    role: member
+
+resources:
+  - name: project
+    endpoint:
+      create:
+        method: POST
+        path: /api/projects
+      idField: _id
+    ownerField: ownerId
+    seed:
+      alice:
+        - title: Alice Canary Project
+          description: Owned exclusively by Alice
+          canaryTag: CANARY_ALICE_PROJECT_01
+      bob:
+        - title: Bob Canary Project
+          description: Owned exclusively by Bob
+          canaryTag: CANARY_BOB_PROJECT_01
+

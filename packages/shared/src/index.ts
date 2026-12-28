@@ -18,3 +18,5 @@ export const PERMYX_INFO: PermyxPackageInfo = {
   targetRuntime: "Node.js 26 LTS",
 } as const;
 
+export * from "./config/index.js";
+

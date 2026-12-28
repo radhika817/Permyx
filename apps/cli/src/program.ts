@@ -1,5 +1,6 @@
 import { PERMYX_INFO } from "@permyx/shared";
 import { Command } from "commander";
+import { registerConfigCommand } from "./commands/config.js";
 import { registerInfoCommand } from "./commands/info.js";
 
 /**
@@ -14,6 +15,7 @@ export function createProgram(): Command {
     .version(PERMYX_INFO.version, "-V, --version", "Display the CLI version");
 
   registerInfoCommand(program);
+  registerConfigCommand(program);
 
   return program;
 }
