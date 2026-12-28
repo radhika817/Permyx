@@ -1,8 +1,10 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DockerClient } from "@permyx/sandbox";
 import { PERMYX_INFO } from "@permyx/shared";
 import { describe, expect, it, vi } from "vitest";
+import { runSandboxDoctor, runSandboxList } from "../src/commands/sandbox.js";
 import { createProgram } from "../src/program.js";
 
 describe("@permyx/cli", () => {
@@ -192,6 +194,48 @@ describe("@permyx/cli", () => {
       stderrSpy.mockRestore();
       process.exitCode = prevExitCode;
       await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("prints runtime diagnostics in `permyx sandbox doctor` and lists only Permyx resources", async () => {
+    const mockClient = new DockerClient({
+      async run(command, args) {
+        if (command === "docker" && args[0] === "info") {
+          return {
+            stdout: JSON.stringify({ Runtimes: { runc: {} } }),
+            stderr: "",
+            exitCode: 0,
+          };
+        }
+        if (command === "docker" && args[0] === "compose") {
+          return { stdout: "2.40.3\n", stderr: "", exitCode: 0 };
+        }
+        if (command === "docker" && args[0] === "ps") {
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        if (command === "docker" && args[0] === "network") {
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        return { stdout: "", stderr: "not found", exitCode: 1 };
+      },
+    });
+
+    const stdoutSpy = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation(() => true);
+
+    try {
+      await runSandboxDoctor(mockClient);
+      await runSandboxList(mockClient);
+
+      const output = stdoutSpy.mock.calls
+        .map((call) => String(call[0]))
+        .join("");
+      expect(output).toContain("Permyx Sandbox Doctor");
+      expect(output).toContain("gVisor mode available:   no");
+      expect(output).toContain("No Permyx-managed sandbox resources found.");
+    } finally {
+      stdoutSpy.mockRestore();
     }
   });
 });

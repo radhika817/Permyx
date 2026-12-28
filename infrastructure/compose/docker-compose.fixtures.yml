@@ -1,0 +1,74 @@
+# Trusted Permyx fixture sandbox environment.
+# ONLY for self-authored Permyx fixtures. Never run untrusted code here.
+
+services:
+  fixture-db:
+    image: mongo:7
+    restart: "no"
+    # MongoDB is intentionally NOT published to any host port.
+    networks:
+      - fixture-db-net
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 0.5
+    pids_limit: 128
+    labels:
+      permyx.managed: "true"
+      permyx.sandbox_id: "${PERMYX_SANDBOX_ID:-local}"
+      permyx.fixture: "${PERMYX_FIXTURE:-default}"
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  fixture-api:
+    build:
+      context: ../docker/fixtures
+      dockerfile: Dockerfile
+    runtime: "${PERMYX_DOCKER_RUNTIME:-runsc}"
+    restart: "no"
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 0.5
+    pids_limit: 128
+    ports:
+      - "127.0.0.1:${PERMYX_TARGET_PORT:-3000}:${PERMYX_TARGET_PORT:-3000}"
+    networks:
+      - fixture-db-net
+      - fixture-api-net
+    depends_on:
+      fixture-db:
+        condition: service_healthy
+    environment:
+      PORT: "${PERMYX_TARGET_PORT:-3000}"
+      MONGODB_URI: "mongodb://fixture-db:27017/permyx_fixture"
+    labels:
+      permyx.managed: "true"
+      permyx.sandbox_id: "${PERMYX_SANDBOX_ID:-local}"
+      permyx.fixture: "${PERMYX_FIXTURE:-default}"
+
+networks:
+  fixture-db-net:
+    driver: bridge
+    internal: true
+    labels:
+      permyx.managed: "true"
+      permyx.sandbox_id: "${PERMYX_SANDBOX_ID:-local}"
+  fixture-api-net:
+    driver: bridge
+    labels:
+      permyx.managed: "true"
+      permyx.sandbox_id: "${PERMYX_SANDBOX_ID:-local}"
+

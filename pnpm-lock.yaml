@@ -184,12 +184,21 @@ importers:
 
   apps/cli:
     dependencies:
+      '@permyx/sandbox':
+        specifier: workspace:*
+        version: link:../../packages/sandbox
       '@permyx/shared':
         specifier: workspace:*
         version: link:../../packages/shared
       commander:
         specifier: ^13.1.0
         version: 13.1.0
+
+  packages/sandbox:
+    dependencies:
+      '@permyx/shared':
+        specifier: workspace:*
+        version: link:../shared
 
   packages/shared:
     dependencies:

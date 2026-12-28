@@ -8,6 +8,7 @@
     "permyx": "./dist/index.js"
   },
   "dependencies": {
+    "@permyx/sandbox": "workspace:*",
     "@permyx/shared": "workspace:*",
     "commander": "^13.1.0"
   },
