@@ -5,6 +5,7 @@ services:
   fixture-db:
     image: mongo:7
     restart: "no"
+    user: "999:999"
     # MongoDB is intentionally NOT published to any host port.
     networks:
       - fixture-db-net
@@ -43,11 +44,9 @@ services:
     mem_limit: 512m
     cpus: 0.5
     pids_limit: 128
-    ports:
-      - "127.0.0.1:${PERMYX_TARGET_PORT:-3000}:${PERMYX_TARGET_PORT:-3000}"
+    # Attached ONLY to the internal network; no published ports and no external gateway.
     networks:
       - fixture-db-net
-      - fixture-api-net
     depends_on:
       fixture-db:
         condition: service_healthy
@@ -58,6 +57,48 @@ services:
       permyx.managed: "true"
       permyx.sandbox_id: "${PERMYX_SANDBOX_ID:-local}"
       permyx.fixture: "${PERMYX_FIXTURE:-default}"
+
+  fixture-ingress:
+    build:
+      context: ../docker/ingress
+      dockerfile: Dockerfile
+    restart: "no"
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    cpus: 0.25
+    pids_limit: 64
+    ports:
+      - "127.0.0.1:${PERMYX_TARGET_PORT:-3000}:${PERMYX_TARGET_PORT:-3000}"
+    networks:
+      - fixture-db-net
+      - fixture-api-net
+    depends_on:
+      fixture-api:
+        condition: service_started
+    environment:
+      PORT: "${PERMYX_TARGET_PORT:-3000}"
+      UPSTREAM_PORT: "${PERMYX_TARGET_PORT:-3000}"
+    labels:
+      permyx.managed: "true"
+      permyx.sandbox_id: "${PERMYX_SANDBOX_ID:-local}"
+      permyx.fixture: "${PERMYX_FIXTURE:-default}"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "const net=require('node:net');const s=net.connect(Number(process.env.PORT||3000),'127.0.0.1',()=>{s.end();process.exit(0);});s.on('error',()=>process.exit(1));",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+      start_period: 1s
 
 networks:
   fixture-db-net:
@@ -71,4 +112,3 @@ networks:
     labels:
       permyx.managed: "true"
       permyx.sandbox_id: "${PERMYX_SANDBOX_ID:-local}"
-

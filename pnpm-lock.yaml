@@ -199,6 +199,10 @@ importers:
       '@permyx/shared':
         specifier: workspace:*
         version: link:../shared
+    devDependencies:
+      yaml:
+        specifier: ^2.7.0
+        version: 2.9.1
 
   packages/shared:
     dependencies:

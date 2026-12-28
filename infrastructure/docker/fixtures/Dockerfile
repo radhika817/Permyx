@@ -1,6 +1,6 @@
-# Trusted fixture runtime image (Node.js 26 LTS target).
+# Trusted fixture runtime image (Node.js 24 LTS locally; Node.js 26 LTS target).
 # Used exclusively for self-authored Permyx benchmark fixtures, never untrusted repos.
-FROM node:26-alpine
+FROM node:24-alpine3.21
 
 WORKDIR /app
 
