@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { SandboxInstance } from "@permyx/sandbox";
 import { Pool } from "undici";
+import type { RawAuthResponse } from "../auth/token-extractor.js";
 import {
   computeEvidenceSha256,
   redactBody,
@@ -12,6 +13,7 @@ import {
   type ControlledHttpExecutorOptions,
   type HttpEvidenceRecord,
   type HttpRequestSpec,
+  type SessionProvider,
   type TargetScope,
 } from "./types.js";
 
@@ -66,6 +68,34 @@ function filterCallerHeaders(
   return sanitized;
 }
 
+function applyManagedHeaders(
+  rawHeaders: Record<string, string>,
+  managedHeaders: Readonly<Record<string, string>>,
+): void {
+  const managedKeysLower = new Set(
+    Object.keys(managedHeaders).map((k) => k.toLowerCase()),
+  );
+  for (const existingKey of Object.keys(rawHeaders)) {
+    if (managedKeysLower.has(existingKey.toLowerCase())) {
+      delete rawHeaders[existingKey];
+    }
+  }
+  for (const [key, value] of Object.entries(managedHeaders)) {
+    rawHeaders[key] = value;
+  }
+}
+
+export interface AuthExtractionOutcome<T> {
+  readonly value: T;
+  readonly secretToRedact?: string;
+}
+
+export interface AuthExecutionResult<T> {
+  readonly evidence: HttpEvidenceRecord;
+  readonly extracted: T;
+  readonly status: number;
+}
+
 /**
  * Executes controlled HTTP requests outside the sandbox against a single
  * loopback `TargetScope` using an Undici `Pool`.
@@ -77,6 +107,7 @@ export class ControlledHttpExecutor {
   private readonly defaultTimeoutMs: number;
   private readonly maxTimeoutMs: number;
   private readonly maxResponseBytes: number;
+  private sessionProvider?: SessionProvider;
   private activeRequests = 0;
   private readonly waitQueue: Array<() => void> = [];
   private disposed = false;
@@ -93,6 +124,7 @@ export class ControlledHttpExecutor {
     this.maxTimeoutMs = options.maxTimeoutMs ?? MAX_REQUEST_TIMEOUT_MS;
     this.maxResponseBytes =
       options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+    this.sessionProvider = options.sessionProvider;
 
     if (
       !Number.isInteger(this.concurrencyLimit) ||
@@ -117,7 +149,41 @@ export class ControlledHttpExecutor {
     return this.disposed;
   }
 
+  setSessionProvider(provider: SessionProvider | undefined): void {
+    this.sessionProvider = provider;
+  }
+
   async execute(spec: HttpRequestSpec): Promise<HttpEvidenceRecord> {
+    const result = await this.performRequest(spec, true);
+    return result.evidence;
+  }
+
+  /**
+   * Executes an authentication request through the same `TargetScope`, `Pool`,
+   * timeout, and response-size caps, exposing the raw response only to the
+   * internal `onRawResponse` callback before evidence redaction.
+   */
+  async executeAuthRequest<T>(
+    spec: HttpRequestSpec,
+    onRawResponse: (raw: RawAuthResponse) => AuthExtractionOutcome<T>,
+  ): Promise<AuthExecutionResult<T>> {
+    const result = await this.performRequest(spec, false, onRawResponse);
+    return {
+      evidence: result.evidence,
+      extracted: result.extracted as T,
+      status: result.status,
+    };
+  }
+
+  private async performRequest<T>(
+    spec: HttpRequestSpec,
+    attachSession: boolean,
+    onRawResponse?: (raw: RawAuthResponse) => AuthExtractionOutcome<T>,
+  ): Promise<{
+    evidence: HttpEvidenceRecord;
+    extracted: T | undefined;
+    status: number;
+  }> {
     if (this.disposed) {
       throw new AttackEngineError(
         "EXECUTOR_DISPOSED",
@@ -158,6 +224,15 @@ export class ControlledHttpExecutor {
         spec.headers,
         `127.0.0.1:${this.scope.port}`,
       );
+
+      const session =
+        attachSession && spec.actor !== "anonymous"
+          ? await this.sessionProvider?.getSession(spec.actor)
+          : undefined;
+
+      if (session) {
+        applyManagedHeaders(rawHeaders, session.headers);
+      }
 
       let serializedBody: string | undefined;
       if (spec.body !== undefined) {
@@ -224,7 +299,25 @@ export class ControlledHttpExecutor {
         }
       }
 
-      const knownSecrets = spec.knownSecrets ?? [];
+      const knownSecrets: string[] = [
+        ...(spec.knownSecrets ?? []),
+        ...(session?.knownSecrets ?? []),
+      ];
+
+      let extracted: T | undefined;
+      if (onRawResponse) {
+        const outcome = onRawResponse({
+          status: response.statusCode,
+          headers: response.headers,
+          body: parsedResponseBody,
+          bodyTruncated,
+        });
+        extracted = outcome.value;
+        if (outcome.secretToRedact) {
+          knownSecrets.push(outcome.secretToRedact);
+        }
+      }
+
       const unsignedEvidence: Omit<HttpEvidenceRecord, "sha256"> = {
         requestId: randomUUID(),
         sandboxId: this.scope.sandboxId,
@@ -246,8 +339,12 @@ export class ControlledHttpExecutor {
       };
 
       return {
-        ...unsignedEvidence,
-        sha256: computeEvidenceSha256(unsignedEvidence),
+        evidence: {
+          ...unsignedEvidence,
+          sha256: computeEvidenceSha256(unsignedEvidence),
+        },
+        extracted,
+        status: response.statusCode,
       };
     } catch (err) {
       if (err instanceof AttackEngineError) {

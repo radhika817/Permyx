@@ -1,4 +1,18 @@
 export {
+  SessionManager,
+  type AuthActor,
+  type SessionManagerOptions,
+} from "./auth/session-manager.js";
+
+export { substituteIdentityTemplate } from "./auth/template.js";
+
+export {
+  extractAuthToken,
+  type RawAuthResponse,
+  type TokenExtractionConfig,
+} from "./auth/token-extractor.js";
+
+export {
   REDACTED_VALUE,
   canonicalizeJson,
   computeEvidenceSha256,

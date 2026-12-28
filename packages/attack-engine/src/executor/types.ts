@@ -56,15 +56,17 @@ export interface ControlledHttpExecutorOptions {
   readonly defaultTimeoutMs?: number;
   readonly maxTimeoutMs?: number;
   readonly maxResponseBytes?: number;
+  readonly sessionProvider?: SessionProvider;
 }
 
 /**
- * Minimal session boundary types for future SessionManager implementation.
+ * Minimal session boundary types for SessionManager.
  * Credentials are never stored in global state or public evidence types.
  */
 export interface ActorSession {
   readonly actor: Exclude<ExecutorActor, "anonymous">;
   readonly headers: Readonly<Record<string, string>>;
+  readonly knownSecrets?: readonly string[];
 }
 
 export interface SessionProvider {
@@ -77,7 +79,11 @@ export type AttackEngineErrorCode =
   | "EXECUTOR_DISPOSED"
   | "REQUEST_TIMEOUT"
   | "TARGET_UNREACHABLE"
-  | "INVALID_CONFIG";
+  | "INVALID_CONFIG"
+  | "AUTH_TEMPLATE_ERROR"
+  | "AUTH_REGISTRATION_FAILED"
+  | "AUTH_LOGIN_FAILED"
+  | "AUTH_TOKEN_EXTRACTION_FAILED";
 
 export class AttackEngineError extends Error {
   readonly code: AttackEngineErrorCode;
