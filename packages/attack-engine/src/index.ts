@@ -55,6 +55,7 @@ export { computeStateDiff, type StateInspector } from "./verifier/state-inspecto
 export {
   DEFAULT_NONEXISTENT_RESOURCE_ID,
   TestMatrixPlanner,
+  type MatrixPlanOptions,
 } from "./verifier/test-matrix.js";
 
 export {

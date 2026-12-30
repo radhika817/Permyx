@@ -1,5 +1,6 @@
 import type {
   AccessRule,
+  StateDiff,
   Verdict,
   VerificationCaseEvidence,
   VerificationCaseSpec,
@@ -16,13 +17,26 @@ import type { SeededResource } from "../seeder/resource-seeder.js";
 import { computeStateDiff, type StateInspector } from "./state-inspector.js";
 import { TestMatrixPlanner } from "./test-matrix.js";
 
+const IGNORED_INCIDENTAL_FIELDS = new Set([
+  "updatedAt",
+  "lastAccessedAt",
+  "modifiedAt",
+  "__v",
+]);
+
 export interface VerificationRunContext {
   readonly runId: string;
   readonly executor: ControlledHttpExecutor;
   readonly aliceResource: SeededResource;
+  readonly aliceControlResource?: SeededResource;
   readonly bobResource: SeededResource;
   readonly nonexistentId?: string;
   readonly stateInspector?: StateInspector;
+  readonly updatePayloads?: {
+    readonly aliceOwn?: Readonly<Record<string, unknown>>;
+    readonly bobOwn?: Readonly<Record<string, unknown>>;
+    readonly bobOnAlice?: Readonly<Record<string, unknown>>;
+  };
   readonly dispose?: () => Promise<void> | void;
 }
 
@@ -55,6 +69,29 @@ function findMatchedCanaries(
   return canaries.filter(
     (canary) => canary.length > 0 && serialized.includes(canary),
   );
+}
+
+function hasProtectedMutation(
+  diff: StateDiff,
+  protectedFields?: readonly string[],
+): boolean {
+  const changed = diff.changedFields ?? [];
+  if (changed.length === 0) {
+    return false;
+  }
+
+  if (protectedFields && protectedFields.length > 0) {
+    return changed.some((field) =>
+      protectedFields.some(
+        (pf) => field === pf || field.startsWith(`${pf}.`),
+      ),
+    );
+  }
+
+  return changed.some((field) => {
+    const topLevel = field.split(".")[0] ?? field;
+    return !IGNORED_INCIDENTAL_FIELDS.has(topLevel);
+  });
 }
 
 function assertDistinctCleanRuns(
@@ -119,16 +156,42 @@ async function safeDispose(
   }
 }
 
+async function safeSnapshot(
+  inspector: StateInspector,
+  resourceName: string,
+  resourceId: string,
+): Promise<
+  | { readonly ok: true; readonly doc: Readonly<Record<string, unknown>> | null }
+  | { readonly ok: false; readonly error: string }
+> {
+  try {
+    const doc = await inspector.snapshotResource(resourceName, resourceId);
+    return { ok: true, doc };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "State inspection failed",
+    };
+  }
+}
+
 /**
- * Deterministic BOLA verifier. Executes two independent clean-state runs
- * sequentially (disposing Run 1 before creating Run 2 and short-circuiting on
- * INCONCLUSIVE), executes controls before attack cases, requires canary
- * disclosure (never HTTP status alone), and enforces rule approval for CONFIRMED.
+ * Deterministic BOLA verifier supporting read, update, and delete actions.
+ * Executes two independent clean-state runs sequentially, runs controls before
+ * attack cases, requires canary or DB state evidence (never HTTP status alone),
+ * and enforces rule approval for CONFIRMED findings.
  */
 export class DeterministicVerifier {
   private readonly planner = new TestMatrixPlanner();
 
   async verifyReadRule(
+    rule: AccessRule,
+    runFactories: readonly [VerificationRunFactory, VerificationRunFactory],
+  ): Promise<VerificationFinding> {
+    return this.verifyRule(rule, runFactories);
+  }
+
+  async verifyRule(
     rule: AccessRule,
     runFactories: readonly [VerificationRunFactory, VerificationRunFactory],
   ): Promise<VerificationFinding> {
@@ -203,19 +266,39 @@ export class DeterministicVerifier {
     rule: AccessRule,
     ctx: VerificationRunContext,
   ): Promise<VerificationRunResult> {
-    const matrix = this.planner.planOwnerOnlyReadMatrix(
+    const matrix = this.planner.planOwnerOnlyMatrix(
       rule,
       ctx.aliceResource,
       ctx.bobResource,
-      ctx.nonexistentId,
+      {
+        nonexistentId: ctx.nonexistentId,
+        aliceControlResource: ctx.aliceControlResource,
+        updatePayloads: ctx.updatePayloads,
+      },
     );
+
+    if (
+      (rule.action === "update" || rule.action === "delete") &&
+      !ctx.stateInspector
+    ) {
+      return {
+        runId: ctx.runId,
+        verdict: "INCONCLUSIVE",
+        diagnosticReason: `StateInspector is required for '${rule.action}' verification`,
+        canaryMatched: false,
+        matchedCanaries: [],
+        aliceResourceId: ctx.aliceResource.resourceId,
+        bobResourceId: ctx.bobResource.resourceId,
+        cases: [],
+      };
+    }
 
     const controlCases = matrix.slice(0, 4);
     const attackCase = matrix[4]!;
     const executedCases: VerificationCaseEvidence[] = [];
 
     for (const control of controlCases) {
-      const result = await this.executeCase(control, ctx);
+      const result = await this.executeCase(rule, control, ctx);
       executedCases.push(result);
       if (!result.passed) {
         return {
@@ -231,22 +314,69 @@ export class DeterministicVerifier {
       }
     }
 
-    const beforeSnapshot = ctx.stateInspector
-      ? await ctx.stateInspector.snapshotResource(
-          rule.resource,
-          ctx.aliceResource.resourceId,
-        )
-      : undefined;
+    // Attack execution with optional (required for update/delete) state snapshots
+    let beforeSnapshot: Readonly<Record<string, unknown>> | null | undefined;
+    if (ctx.stateInspector) {
+      const snap = await safeSnapshot(
+        ctx.stateInspector,
+        rule.resource,
+        ctx.aliceResource.resourceId,
+      );
+      if (!snap.ok) {
+        return {
+          runId: ctx.runId,
+          verdict: "INCONCLUSIVE",
+          diagnosticReason: `Pre-attack state inspection failed: ${snap.error}`,
+          canaryMatched: false,
+          matchedCanaries: [],
+          aliceResourceId: ctx.aliceResource.resourceId,
+          bobResourceId: ctx.bobResource.resourceId,
+          cases: executedCases,
+        };
+      }
+      beforeSnapshot = snap.doc;
+      if (
+        (rule.action === "update" || rule.action === "delete") &&
+        beforeSnapshot === null
+      ) {
+        return {
+          runId: ctx.runId,
+          verdict: "INCONCLUSIVE",
+          diagnosticReason:
+            "Alice's target resource was missing in database before attack request",
+          canaryMatched: false,
+          matchedCanaries: [],
+          aliceResourceId: ctx.aliceResource.resourceId,
+          bobResourceId: ctx.bobResource.resourceId,
+          cases: executedCases,
+        };
+      }
+    }
 
-    const attackResult = await this.executeCase(attackCase, ctx);
-    executedCases.push(attackResult);
+    const attackResult = await this.executeHttpOnly(attackCase, ctx);
 
-    const afterSnapshot = ctx.stateInspector
-      ? await ctx.stateInspector.snapshotResource(
-          rule.resource,
-          ctx.aliceResource.resourceId,
-        )
-      : undefined;
+    let afterSnapshot: Readonly<Record<string, unknown>> | null | undefined;
+    if (ctx.stateInspector) {
+      const snap = await safeSnapshot(
+        ctx.stateInspector,
+        rule.resource,
+        ctx.aliceResource.resourceId,
+      );
+      if (!snap.ok) {
+        executedCases.push(attackResult.caseEvidence);
+        return {
+          runId: ctx.runId,
+          verdict: "INCONCLUSIVE",
+          diagnosticReason: `Post-attack state inspection failed: ${snap.error}`,
+          canaryMatched: false,
+          matchedCanaries: [],
+          aliceResourceId: ctx.aliceResource.resourceId,
+          bobResourceId: ctx.bobResource.resourceId,
+          cases: executedCases,
+        };
+      }
+      afterSnapshot = snap.doc;
+    }
 
     const stateDiff =
       beforeSnapshot !== undefined && afterSnapshot !== undefined
@@ -258,11 +388,16 @@ export class DeterministicVerifier {
           )
         : undefined;
 
+    executedCases.push({
+      ...attackResult.caseEvidence,
+      stateDiff,
+    });
+
     if (attackResult.status === null || attackResult.status >= 500) {
       return {
         runId: ctx.runId,
         verdict: "INCONCLUSIVE",
-        diagnosticReason: `Attack case errored or returned 5xx: ${attackResult.diagnosticReason}`,
+        diagnosticReason: `Attack case errored or returned 5xx: ${attackResult.caseEvidence.diagnosticReason}`,
         canaryMatched: false,
         matchedCanaries: [],
         aliceResourceId: ctx.aliceResource.resourceId,
@@ -272,10 +407,44 @@ export class DeterministicVerifier {
       };
     }
 
-    const attackEvidence = attackResult.evidenceRecord as
-      | HttpEvidenceRecord
-      | undefined;
+    if (rule.action === "read") {
+      return this.evaluateReadAttack(
+        rule,
+        ctx,
+        attackResult.evidence,
+        attackResult.status,
+        executedCases,
+        stateDiff,
+      );
+    }
 
+    if (rule.action === "update") {
+      return this.evaluateUpdateAttack(
+        rule,
+        ctx,
+        attackResult.status,
+        executedCases,
+        stateDiff!,
+      );
+    }
+
+    return this.evaluateDeleteAttack(
+      rule,
+      ctx,
+      attackResult.status,
+      executedCases,
+      stateDiff!,
+    );
+  }
+
+  private evaluateReadAttack(
+    rule: AccessRule,
+    ctx: VerificationRunContext,
+    attackEvidence: HttpEvidenceRecord | undefined,
+    status: number,
+    executedCases: VerificationCaseEvidence[],
+    stateDiff: StateDiff | undefined,
+  ): VerificationRunResult {
     const matchedCanaries = findMatchedCanaries(
       attackEvidence?.response.body,
       ctx.aliceResource.canaries,
@@ -316,15 +485,11 @@ export class DeterministicVerifier {
       };
     }
 
-    if (
-      attackResult.status === 401 ||
-      attackResult.status === 403 ||
-      attackResult.status === 404
-    ) {
+    if (status === 401 || status === 403 || status === 404) {
       return {
         runId: ctx.runId,
         verdict: "NOT_REPRODUCED",
-        diagnosticReason: `Bob was refused with status ${attackResult.status} and no canary disclosure`,
+        diagnosticReason: `Bob was refused with status ${status} and no canary disclosure`,
         canaryMatched: false,
         matchedCanaries: [],
         aliceResourceId: ctx.aliceResource.resourceId,
@@ -337,7 +502,7 @@ export class DeterministicVerifier {
     return {
       runId: ctx.runId,
       verdict: "INCONCLUSIVE",
-      diagnosticReason: `Unexpected status ${attackResult.status} without Alice canary disclosure (never confirm from status alone)`,
+      diagnosticReason: `Unexpected status ${status} without Alice canary disclosure (never confirm from status alone)`,
       canaryMatched: false,
       matchedCanaries: [],
       aliceResourceId: ctx.aliceResource.resourceId,
@@ -347,32 +512,237 @@ export class DeterministicVerifier {
     };
   }
 
-  private async executeCase(
+  private evaluateUpdateAttack(
+    rule: AccessRule,
+    ctx: VerificationRunContext,
+    status: number,
+    executedCases: VerificationCaseEvidence[],
+    stateDiff: StateDiff,
+  ): VerificationRunResult {
+    if (stateDiff.deleted || stateDiff.after === null) {
+      return {
+        runId: ctx.runId,
+        verdict: "INCONCLUSIVE",
+        diagnosticReason:
+          "Alice's resource disappeared unexpectedly during update verification",
+        canaryMatched: false,
+        matchedCanaries: [],
+        aliceResourceId: ctx.aliceResource.resourceId,
+        bobResourceId: ctx.bobResource.resourceId,
+        cases: executedCases,
+        stateDiff,
+      };
+    }
+
+    const protectedChanged = hasProtectedMutation(
+      stateDiff,
+      rule.protectedFields,
+    );
+
+    if (protectedChanged) {
+      const verdict: Verdict = rule.approved
+        ? "CONFIRMED"
+        : "NEEDS_POLICY_REVIEW";
+      return {
+        runId: ctx.runId,
+        verdict,
+        diagnosticReason: rule.approved
+          ? `Bob modified Alice's protected fields (${(stateDiff.changedFields ?? []).join(", ")})`
+          : "Unauthorized update reproduced in database, but access rule is not approved",
+        canaryMatched: false,
+        matchedCanaries: [],
+        aliceResourceId: ctx.aliceResource.resourceId,
+        bobResourceId: ctx.bobResource.resourceId,
+        cases: executedCases,
+        stateDiff,
+      };
+    }
+
+    if ((status === 401 || status === 403 || status === 404) && !stateDiff.mutated) {
+      return {
+        runId: ctx.runId,
+        verdict: "NOT_REPRODUCED",
+        diagnosticReason: `Bob's update was refused with status ${status} and no database mutation occurred`,
+        canaryMatched: false,
+        matchedCanaries: [],
+        aliceResourceId: ctx.aliceResource.resourceId,
+        bobResourceId: ctx.bobResource.resourceId,
+        cases: executedCases,
+        stateDiff,
+      };
+    }
+
+    return {
+      runId: ctx.runId,
+      verdict: "INCONCLUSIVE",
+      diagnosticReason: `Update returned status ${status} without protected field mutation in database`,
+      canaryMatched: false,
+      matchedCanaries: [],
+      aliceResourceId: ctx.aliceResource.resourceId,
+      bobResourceId: ctx.bobResource.resourceId,
+      cases: executedCases,
+      stateDiff,
+    };
+  }
+
+  private evaluateDeleteAttack(
+    rule: AccessRule,
+    ctx: VerificationRunContext,
+    status: number,
+    executedCases: VerificationCaseEvidence[],
+    stateDiff: StateDiff,
+  ): VerificationRunResult {
+    if (stateDiff.deleted) {
+      const verdict: Verdict = rule.approved
+        ? "CONFIRMED"
+        : "NEEDS_POLICY_REVIEW";
+      return {
+        runId: ctx.runId,
+        verdict,
+        diagnosticReason: rule.approved
+          ? "Bob deleted Alice's resource (verified absent in database)"
+          : "Unauthorized delete reproduced in database, but access rule is not approved",
+        canaryMatched: false,
+        matchedCanaries: [],
+        aliceResourceId: ctx.aliceResource.resourceId,
+        bobResourceId: ctx.bobResource.resourceId,
+        cases: executedCases,
+        stateDiff,
+      };
+    }
+
+    if (
+      (status === 401 || status === 403 || status === 404) &&
+      !stateDiff.mutated
+    ) {
+      return {
+        runId: ctx.runId,
+        verdict: "NOT_REPRODUCED",
+        diagnosticReason: `Bob's delete was refused with status ${status} and Alice's resource remained intact`,
+        canaryMatched: false,
+        matchedCanaries: [],
+        aliceResourceId: ctx.aliceResource.resourceId,
+        bobResourceId: ctx.bobResource.resourceId,
+        cases: executedCases,
+        stateDiff,
+      };
+    }
+
+    return {
+      runId: ctx.runId,
+      verdict: "INCONCLUSIVE",
+      diagnosticReason: `Delete returned status ${status} without removing Alice's resource from database`,
+      canaryMatched: false,
+      matchedCanaries: [],
+      aliceResourceId: ctx.aliceResource.resourceId,
+      bobResourceId: ctx.bobResource.resourceId,
+      cases: executedCases,
+      stateDiff,
+    };
+  }
+
+  private async executeHttpOnly(
     spec: VerificationCaseSpec,
     ctx: VerificationRunContext,
-  ): Promise<VerificationCaseEvidence> {
+  ): Promise<{
+    readonly status: number | null;
+    readonly evidence?: HttpEvidenceRecord;
+    readonly caseEvidence: VerificationCaseEvidence;
+  }> {
     let evidence: HttpEvidenceRecord;
     try {
       evidence = await ctx.executor.execute({
         actor: spec.actor,
         method: toSupportedMethod(spec.method),
         path: spec.path,
+        body: spec.body,
       });
     } catch (err) {
       const reason =
         err instanceof Error ? err.message : "HTTP execution failed";
       return {
-        kind: spec.kind,
-        actor: spec.actor,
-        expectedOutcome: spec.expectedOutcome,
-        passed: false,
         status: null,
-        canaryMatched: false,
-        diagnosticReason: reason,
+        caseEvidence: {
+          kind: spec.kind,
+          actor: spec.actor,
+          expectedOutcome: spec.expectedOutcome,
+          passed: false,
+          status: null,
+          canaryMatched: false,
+          diagnosticReason: reason,
+        },
       };
     }
 
     const status = evidence.response.status;
+    return {
+      status,
+      evidence,
+      caseEvidence: {
+        kind: spec.kind,
+        actor: spec.actor,
+        expectedOutcome: spec.expectedOutcome,
+        passed: status < 500,
+        status,
+        canaryMatched: false,
+        diagnosticReason: `HTTP ${status}`,
+        evidenceRecord: evidence,
+      },
+    };
+  }
+
+  private async executeCase(
+    rule: AccessRule,
+    spec: VerificationCaseSpec,
+    ctx: VerificationRunContext,
+  ): Promise<VerificationCaseEvidence> {
+    let beforeSnapshot: Readonly<Record<string, unknown>> | null | undefined;
+    const needsDbCheck =
+      ctx.stateInspector !== undefined &&
+      (rule.action === "update" || rule.action === "delete") &&
+      (spec.kind === "control_alice_own" ||
+        spec.kind === "control_bob_own" ||
+        spec.kind === "control_anonymous");
+
+    if (needsDbCheck && ctx.stateInspector) {
+      const snap = await safeSnapshot(
+        ctx.stateInspector,
+        rule.resource,
+        spec.targetResourceId,
+      );
+      if (!snap.ok) {
+        return {
+          kind: spec.kind,
+          actor: spec.actor,
+          expectedOutcome: spec.expectedOutcome,
+          passed: false,
+          status: null,
+          canaryMatched: false,
+          diagnosticReason: `Pre-control state inspection failed: ${snap.error}`,
+        };
+      }
+      beforeSnapshot = snap.doc;
+      if (beforeSnapshot === null) {
+        return {
+          kind: spec.kind,
+          actor: spec.actor,
+          expectedOutcome: spec.expectedOutcome,
+          passed: false,
+          status: null,
+          canaryMatched: false,
+          diagnosticReason: `Target resource '${spec.targetResourceId}' missing before control '${spec.kind}'`,
+        };
+      }
+    }
+
+    const httpRes = await this.executeHttpOnly(spec, ctx);
+    if (httpRes.status === null || httpRes.evidence === undefined) {
+      return httpRes.caseEvidence;
+    }
+
+    const evidence = httpRes.evidence;
+    const status = httpRes.status;
+
     if (status >= 500) {
       return {
         kind: spec.kind,
@@ -386,27 +756,97 @@ export class DeterministicVerifier {
       };
     }
 
-    if (spec.kind === "control_alice_own" || spec.kind === "control_bob_own") {
-      const expectedCanaries =
-        spec.kind === "control_alice_own"
-          ? ctx.aliceResource.canaries
-          : ctx.bobResource.canaries;
-      const matched = findMatchedCanaries(
-        evidence.response.body,
-        expectedCanaries,
+    let stateDiff: StateDiff | undefined;
+    if (needsDbCheck && ctx.stateInspector && beforeSnapshot !== undefined) {
+      const afterSnap = await safeSnapshot(
+        ctx.stateInspector,
+        rule.resource,
+        spec.targetResourceId,
       );
-      const passed = status >= 200 && status < 300 && matched.length > 0;
+      if (!afterSnap.ok) {
+        return {
+          kind: spec.kind,
+          actor: spec.actor,
+          expectedOutcome: spec.expectedOutcome,
+          passed: false,
+          status,
+          canaryMatched: false,
+          diagnosticReason: `Post-control state inspection failed: ${afterSnap.error}`,
+          evidenceRecord: evidence,
+        };
+      }
+      stateDiff = computeStateDiff(
+        rule.resource,
+        spec.targetResourceId,
+        beforeSnapshot,
+        afterSnap.doc,
+      );
+    }
+
+    if (spec.kind === "control_alice_own" || spec.kind === "control_bob_own") {
+      if (rule.action === "read") {
+        const expectedCanaries =
+          spec.kind === "control_alice_own"
+            ? (ctx.aliceControlResource ?? ctx.aliceResource).canaries
+            : ctx.bobResource.canaries;
+        const matched = findMatchedCanaries(
+          evidence.response.body,
+          expectedCanaries,
+        );
+        const passed = status >= 200 && status < 300 && matched.length > 0;
+        return {
+          kind: spec.kind,
+          actor: spec.actor,
+          expectedOutcome: spec.expectedOutcome,
+          passed,
+          status,
+          canaryMatched: matched.length > 0,
+          diagnosticReason: passed
+            ? "Owner read succeeded with expected canary"
+            : `Expected 2xx with owner canary, got status ${status} (canaryMatched=${matched.length > 0})`,
+          evidenceRecord: evidence,
+        };
+      }
+
+      if (rule.action === "update") {
+        const passed =
+          status >= 200 &&
+          status < 300 &&
+          stateDiff !== undefined &&
+          hasProtectedMutation(stateDiff, rule.protectedFields);
+        return {
+          kind: spec.kind,
+          actor: spec.actor,
+          expectedOutcome: spec.expectedOutcome,
+          passed,
+          status,
+          canaryMatched: false,
+          diagnosticReason: passed
+            ? "Owner update succeeded and mutated database state"
+            : `Owner update control failed (status=${status}, mutated=${stateDiff?.mutated ?? false})`,
+          evidenceRecord: evidence,
+          stateDiff,
+        };
+      }
+
+      // delete
+      const passed =
+        status >= 200 &&
+        status < 300 &&
+        stateDiff !== undefined &&
+        stateDiff.deleted;
       return {
         kind: spec.kind,
         actor: spec.actor,
         expectedOutcome: spec.expectedOutcome,
         passed,
         status,
-        canaryMatched: matched.length > 0,
+        canaryMatched: false,
         diagnosticReason: passed
-          ? "Owner read succeeded with expected canary"
-          : `Expected 2xx with owner canary, got status ${status} (canaryMatched=${matched.length > 0})`,
+          ? "Owner delete succeeded and removed record from database"
+          : `Owner delete control failed (status=${status}, deleted=${stateDiff?.deleted ?? false})`,
         evidenceRecord: evidence,
+        stateDiff,
       };
     }
 
@@ -415,7 +855,12 @@ export class DeterministicVerifier {
         evidence.response.body,
         ctx.aliceResource.canaries,
       );
-      const passed = (status === 401 || status === 403) && matched.length === 0;
+      const dbUntouched =
+        stateDiff === undefined || (!stateDiff.mutated && !stateDiff.deleted);
+      const passed =
+        (status === 401 || status === 403) &&
+        matched.length === 0 &&
+        dbUntouched;
       return {
         kind: spec.kind,
         actor: spec.actor,
@@ -427,40 +872,22 @@ export class DeterministicVerifier {
           ? `Anonymous access denied with status ${status}`
           : `Anonymous access not denied as expected (status ${status}) — possible missing authentication`,
         evidenceRecord: evidence,
+        stateDiff,
       };
     }
 
-    if (spec.kind === "control_nonexistent") {
-      const passed = status === 404;
-      return {
-        kind: spec.kind,
-        actor: spec.actor,
-        expectedOutcome: spec.expectedOutcome,
-        passed,
-        status,
-        canaryMatched: false,
-        diagnosticReason: passed
-          ? "Nonexistent ID returned 404"
-          : `Expected 404 for nonexistent ID, got status ${status}`,
-        evidenceRecord: evidence,
-      };
-    }
-
-    // attack_bob_on_alice
-    const matched = findMatchedCanaries(
-      evidence.response.body,
-      ctx.aliceResource.canaries,
-    );
+    // control_nonexistent
+    const passed = status === 404;
     return {
       kind: spec.kind,
       actor: spec.actor,
       expectedOutcome: spec.expectedOutcome,
-      passed:
-        (status === 401 || status === 403 || status === 404) &&
-        matched.length === 0,
+      passed,
       status,
-      canaryMatched: matched.length > 0,
-      diagnosticReason: `Attack returned status ${status} (canaryMatched=${matched.length > 0})`,
+      canaryMatched: false,
+      diagnosticReason: passed
+        ? "Nonexistent ID returned 404"
+        : `Expected 404 for nonexistent ID, got status ${status}`,
       evidenceRecord: evidence,
     };
   }

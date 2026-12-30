@@ -45,6 +45,7 @@ export const accessRuleSchema = z
     allowedRelationship: allowedRelationshipSchema,
     approved: z.boolean(),
     approvedBy: z.string().trim().min(1).optional(),
+    protectedFields: z.array(z.string().trim().min(1)).min(1).optional(),
     sourceEvidence: sourceEvidenceSchema.optional(),
   })
   .strict();
@@ -59,6 +60,7 @@ export interface StateDiff {
   readonly after: Readonly<Record<string, unknown>> | null;
   readonly mutated: boolean;
   readonly deleted: boolean;
+  readonly changedFields?: readonly string[];
 }
 
 export type VerificationCaseKind =
@@ -75,6 +77,7 @@ export interface VerificationCaseSpec {
   readonly path: string;
   readonly targetResourceId: string;
   readonly expectedOutcome: "success" | "denied" | "not_found";
+  readonly body?: unknown;
 }
 
 export interface VerificationCaseEvidence {
@@ -86,6 +89,7 @@ export interface VerificationCaseEvidence {
   readonly canaryMatched: boolean;
   readonly diagnosticReason: string;
   readonly evidenceRecord?: unknown;
+  readonly stateDiff?: StateDiff;
 }
 
 export interface VerificationRunResult {

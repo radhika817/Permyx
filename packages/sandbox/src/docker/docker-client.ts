@@ -89,6 +89,15 @@ export interface ComposeDownOptions {
   readonly timeoutMs?: number;
 }
 
+export interface ComposeExecOptions {
+  readonly composeFilePath: string;
+  readonly projectName: string;
+  readonly service: string;
+  readonly command: readonly string[];
+  readonly env?: Readonly<Record<string, string>>;
+  readonly timeoutMs?: number;
+}
+
 function parseLabelString(rawLabels: unknown): Record<string, string> {
   if (typeof rawLabels !== "string" || rawLabels.trim().length === 0) {
     return {};
@@ -205,6 +214,28 @@ export class DockerClient {
         timeoutMs: options.timeoutMs ?? 60_000,
       },
     );
+  }
+
+  async composeExec(options: ComposeExecOptions): Promise<CommandResult> {
+    const args: string[] = [
+      "compose",
+      "-f",
+      options.composeFilePath,
+      "-p",
+      options.projectName,
+      "exec",
+      "-T",
+    ];
+    if (options.env) {
+      for (const [key, value] of Object.entries(options.env)) {
+        args.push("-e", `${key}=${value}`);
+      }
+    }
+    args.push(options.service, ...options.command);
+
+    return this.runner.run("docker", args, {
+      timeoutMs: options.timeoutMs ?? 10_000,
+    });
   }
 
   async listPermyxContainers(

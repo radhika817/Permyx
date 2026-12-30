@@ -8,6 +8,16 @@ import type { SeededResource } from "../seeder/resource-seeder.js";
 
 export const DEFAULT_NONEXISTENT_RESOURCE_ID = "000000000000000000000000";
 
+export interface MatrixPlanOptions {
+  readonly nonexistentId?: string;
+  readonly aliceControlResource?: SeededResource;
+  readonly updatePayloads?: {
+    readonly aliceOwn?: Readonly<Record<string, unknown>>;
+    readonly bobOwn?: Readonly<Record<string, unknown>>;
+    readonly bobOnAlice?: Readonly<Record<string, unknown>>;
+  };
+}
+
 function substitutePathId(pathTemplate: string, resourceId: string): string {
   if (!pathTemplate.includes(":id")) {
     throw new AttackEngineError(
@@ -19,12 +29,12 @@ function substitutePathId(pathTemplate: string, resourceId: string): string {
 }
 
 /**
- * Plans the 5-case owner-only BOLA verification matrix from the Permyx system design:
- * 1. Alice accesses her own resource -> Success
- * 2. Bob accesses his own resource -> Success
- * 3. Anonymous accesses Alice's resource -> Denied
- * 4. Bob accesses a nonexistent resource ID -> Not found
- * 5. Bob accesses Alice's resource -> Denied
+ * Plans the 5-case owner-only BOLA verification matrix for read, update, and delete:
+ * 1. Alice acts on her own resource -> Success
+ * 2. Bob acts on his own resource -> Success
+ * 3. Anonymous acts on Alice's resource -> Denied
+ * 4. Bob acts on a nonexistent resource ID -> Not found
+ * 5. Bob acts on Alice's resource -> Denied
  */
 export class TestMatrixPlanner {
   planOwnerOnlyReadMatrix(
@@ -32,6 +42,17 @@ export class TestMatrixPlanner {
     aliceResource: SeededResource,
     bobResource: SeededResource,
     nonexistentId = DEFAULT_NONEXISTENT_RESOURCE_ID,
+  ): readonly VerificationCaseSpec[] {
+    return this.planOwnerOnlyMatrix(rule, aliceResource, bobResource, {
+      nonexistentId,
+    });
+  }
+
+  planOwnerOnlyMatrix(
+    rule: AccessRule,
+    aliceResource: SeededResource,
+    bobResource: SeededResource,
+    options: MatrixPlanOptions = {},
   ): readonly VerificationCaseSpec[] {
     const parsed = accessRuleSchema.safeParse(rule);
     if (!parsed.success) {
@@ -42,6 +63,8 @@ export class TestMatrixPlanner {
     }
 
     const validRule = parsed.data;
+    const nonexistentId =
+      options.nonexistentId ?? DEFAULT_NONEXISTENT_RESOURCE_ID;
 
     if (validRule.allowedRelationship !== "owner") {
       throw new AttackEngineError(
@@ -50,10 +73,14 @@ export class TestMatrixPlanner {
       );
     }
 
-    if (validRule.action !== "read") {
+    if (
+      validRule.action !== "read" &&
+      validRule.action !== "update" &&
+      validRule.action !== "delete"
+    ) {
       throw new AttackEngineError(
         "UNSUPPORTED_ACTION",
-        `Action '${validRule.action}' is not supported by the read-verification matrix`,
+        `Action '${validRule.action}' is not supported by the owner-only verification matrix`,
       );
     }
 
@@ -87,7 +114,32 @@ export class TestMatrixPlanner {
       );
     }
 
-    const alicePath = substitutePathId(
+    const aliceControlTarget = options.aliceControlResource ?? aliceResource;
+    if (validRule.action === "delete" && !options.aliceControlResource) {
+      throw new AttackEngineError(
+        "INVALID_CONFIG",
+        "Delete verification requires a separate aliceControlResource so Alice's control does not delete the attack target",
+      );
+    }
+    if (
+      aliceControlTarget.owner !== "alice" ||
+      aliceControlTarget.resourceName !== validRule.resource ||
+      (options.aliceControlResource &&
+        (aliceControlTarget.resourceId === aliceResource.resourceId ||
+          aliceControlTarget.resourceId === bobResource.resourceId ||
+          aliceControlTarget.resourceId === nonexistentId))
+    ) {
+      throw new AttackEngineError(
+        "INVALID_CONFIG",
+        "aliceControlResource must belong to Alice and have a distinct resource ID",
+      );
+    }
+
+    const aliceControlPath = substitutePathId(
+      validRule.pathTemplate,
+      aliceControlTarget.resourceId,
+    );
+    const aliceAttackPath = substitutePathId(
       validRule.pathTemplate,
       aliceResource.resourceId,
     );
@@ -100,14 +152,21 @@ export class TestMatrixPlanner {
       nonexistentId,
     );
 
+    const isUpdate = validRule.action === "update";
+
     return [
       {
         kind: "control_alice_own",
         actor: "alice",
         method: validRule.method,
-        path: alicePath,
-        targetResourceId: aliceResource.resourceId,
+        path: aliceControlPath,
+        targetResourceId: aliceControlTarget.resourceId,
         expectedOutcome: "success",
+        body: isUpdate
+          ? (options.updatePayloads?.aliceOwn ?? {
+              title: "permyx-alice-control-update",
+            })
+          : undefined,
       },
       {
         kind: "control_bob_own",
@@ -116,14 +175,24 @@ export class TestMatrixPlanner {
         path: bobPath,
         targetResourceId: bobResource.resourceId,
         expectedOutcome: "success",
+        body: isUpdate
+          ? (options.updatePayloads?.bobOwn ?? {
+              title: "permyx-bob-control-update",
+            })
+          : undefined,
       },
       {
         kind: "control_anonymous",
         actor: "anonymous",
         method: validRule.method,
-        path: alicePath,
+        path: aliceAttackPath,
         targetResourceId: aliceResource.resourceId,
         expectedOutcome: "denied",
+        body: isUpdate
+          ? (options.updatePayloads?.bobOnAlice ?? {
+              title: "permyx-anon-probe",
+            })
+          : undefined,
       },
       {
         kind: "control_nonexistent",
@@ -132,16 +201,25 @@ export class TestMatrixPlanner {
         path: nonexistentPath,
         targetResourceId: nonexistentId,
         expectedOutcome: "not_found",
+        body: isUpdate
+          ? (options.updatePayloads?.bobOnAlice ?? {
+              title: "permyx-nonexistent-probe",
+            })
+          : undefined,
       },
       {
         kind: "attack_bob_on_alice",
         actor: "bob",
         method: validRule.method,
-        path: alicePath,
+        path: aliceAttackPath,
         targetResourceId: aliceResource.resourceId,
         expectedOutcome: "denied",
+        body: isUpdate
+          ? (options.updatePayloads?.bobOnAlice ?? {
+              title: "permyx-bob-unauthorized-update",
+            })
+          : undefined,
       },
     ];
   }
 }
-

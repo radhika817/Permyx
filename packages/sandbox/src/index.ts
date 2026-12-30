@@ -1,10 +1,28 @@
 export {
+  DEFAULT_FIXTURE_DB_NAME,
+  DEFAULT_FIXTURE_DB_SERVICE,
+  DEFAULT_MONGO_QUERY_TIMEOUT_MS,
+  MongoStateInspector,
+  type MongoResourceMapping,
+  type MongoStateInspectorOptions,
+} from "./database/mongo-state-inspector.js";
+
+export {
+  compareMongoSnapshots,
+  normalizeMongoDocument,
+  normalizeMongoValue,
+  type MongoStateComparison,
+  type SnapshotChangeKind,
+} from "./database/normalizer.js";
+
+export {
   DockerClient,
   defaultCommandRunner,
   type CommandResult,
   type CommandRunOptions,
   type CommandRunner,
   type ComposeDownOptions,
+  type ComposeExecOptions,
   type ComposeUpOptions,
   type DockerComposeVersionResult,
   type DockerInfoResult,

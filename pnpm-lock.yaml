@@ -194,6 +194,18 @@ importers:
         specifier: ^13.1.0
         version: 13.1.0
 
+  benchmarks:
+    dependencies:
+      '@permyx/attack-engine':
+        specifier: workspace:*
+        version: link:../packages/attack-engine
+      '@permyx/sandbox':
+        specifier: workspace:*
+        version: link:../packages/sandbox
+      '@permyx/shared':
+        specifier: workspace:*
+        version: link:../packages/shared
+
   packages/attack-engine:
     dependencies:
       '@permyx/sandbox':

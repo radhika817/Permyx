@@ -1,0 +1,17 @@
+{
+  "name": "@permyx/benchmarks",
+  "version": "0.1.0",
+  "private": true,
+  "description": "10-pair vulnerable/secure BOLA benchmark suite for Permyx",
+  "type": "module",
+  "dependencies": {
+    "@permyx/attack-engine": "workspace:*",
+    "@permyx/sandbox": "workspace:*",
+    "@permyx/shared": "workspace:*"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  }
+}
+
