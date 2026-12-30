@@ -34,6 +34,30 @@ export {
 } from "./executor/scope-guard.js";
 
 export {
+  ResourceSeeder,
+  SeededResourceRegistry,
+  extractResourceId,
+  generateCanary,
+  injectCanaries,
+  type ResourceOwner,
+  type SeededResource,
+  type SeedingResult,
+} from "./seeder/resource-seeder.js";
+
+export {
+  DeterministicVerifier,
+  type VerificationRunContext,
+  type VerificationRunFactory,
+} from "./verifier/deterministic-verifier.js";
+
+export { computeStateDiff, type StateInspector } from "./verifier/state-inspector.js";
+
+export {
+  DEFAULT_NONEXISTENT_RESOURCE_ID,
+  TestMatrixPlanner,
+} from "./verifier/test-matrix.js";
+
+export {
   AttackEngineError,
   type ActorSession,
   type AttackEngineErrorCode,

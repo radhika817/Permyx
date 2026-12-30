@@ -19,4 +19,5 @@ export const PERMYX_INFO: PermyxPackageInfo = {
 } as const;
 
 export * from "./config/index.js";
+export * from "./verification/types.js";
 

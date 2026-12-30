@@ -83,7 +83,10 @@ export type AttackEngineErrorCode =
   | "AUTH_TEMPLATE_ERROR"
   | "AUTH_REGISTRATION_FAILED"
   | "AUTH_LOGIN_FAILED"
-  | "AUTH_TOKEN_EXTRACTION_FAILED";
+  | "AUTH_TOKEN_EXTRACTION_FAILED"
+  | "SEEDING_FAILED"
+  | "UNSUPPORTED_RELATIONSHIP"
+  | "UNSUPPORTED_ACTION";
 
 export class AttackEngineError extends Error {
   readonly code: AttackEngineErrorCode;
