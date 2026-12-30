@@ -11,6 +11,8 @@ export interface RunningBenchmarkFixture {
   close(): Promise<void>;
 }
 
+const NOTE_ALLOWED_UPDATE_FIELDS = new Set(["title", "content", "canaryTag"]);
+
 /**
  * Starts an isolated, self-contained fixture HTTP server + in-memory document
  * store for a benchmark pair in either `vulnerable` or `secure` mode.
@@ -32,7 +34,8 @@ export async function startBenchmarkFixture(
       const body = rawBody.trim()
         ? (JSON.parse(rawBody) as Record<string, unknown>)
         : {};
-      const urlPath = (req.url ?? "/").split("?")[0] ?? "/";
+      const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      const urlPath = parsedUrl.pathname;
 
       if (req.method === "GET" && urlPath === "/health") {
         res.writeHead(200, { "content-type": "application/json" });
@@ -89,6 +92,7 @@ export async function startBenchmarkFixture(
         const record: Record<string, unknown> = {
           _id: id,
           [pair.ownerField]: currentUserId,
+          isLocked: false,
           ...body,
           updatedAt: new Date().toISOString(),
         };
@@ -108,6 +112,75 @@ export async function startBenchmarkFixture(
         }
 
         const isOwner = existing[pair.ownerField] === currentUserId;
+
+        // Pair 04: Query ownerId spoofing
+        if (pair.id === "04-note-read-query-owner-spoof" && req.method === "GET") {
+          if (variant === "vulnerable") {
+            const claimedOwner = parsedUrl.searchParams.get("ownerId");
+            // Vulnerable: trusts attacker-supplied ?ownerId or skips user check when omitted
+            if (claimedOwner && claimedOwner !== existing[pair.ownerField]) {
+              res.writeHead(403, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: "Forbidden" }));
+              return;
+            }
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify(existing));
+            return;
+          }
+          // Secure: ignores ?ownerId query param and enforces authenticated currentUserId
+          if (!isOwner) {
+            res.writeHead(403, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: "Forbidden" }));
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify(existing));
+          return;
+        }
+
+        // Pair 05: Mass assignment on update
+        if (
+          pair.id === "05-note-update-mass-assignment" &&
+          (req.method === "PUT" || req.method === "PATCH")
+        ) {
+          if (variant === "vulnerable") {
+            // Vulnerable: no owner check and blindly spreads all body fields (mass assignment)
+            const updated: Record<string, unknown> = {
+              ...existing,
+              ...body,
+              _id: existing._id,
+              updatedAt: new Date().toISOString(),
+            };
+            docs.set(id, updated);
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify(updated));
+            return;
+          }
+          // Secure: enforces ownership AND allowlists only editable fields (never ownerId/isLocked)
+          if (!isOwner) {
+            res.writeHead(403, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: "Forbidden" }));
+            return;
+          }
+          const filteredBody: Record<string, unknown> = {};
+          for (const [key, val] of Object.entries(body)) {
+            if (NOTE_ALLOWED_UPDATE_FIELDS.has(key)) {
+              filteredBody[key] = val;
+            }
+          }
+          const updated: Record<string, unknown> = {
+            ...existing,
+            ...filteredBody,
+            _id: existing._id,
+            [pair.ownerField]: existing[pair.ownerField],
+            updatedAt: new Date().toISOString(),
+          };
+          docs.set(id, updated);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify(updated));
+          return;
+        }
+
         if (variant === "secure" && !isOwner) {
           res.writeHead(403, { "content-type": "application/json" });
           res.end(JSON.stringify({ error: "Forbidden" }));
@@ -225,4 +298,3 @@ export async function startBenchmarkFixture(
     },
   };
 }
-

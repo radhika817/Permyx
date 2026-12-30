@@ -11,6 +11,49 @@ export interface StateInspector {
   ): Promise<Readonly<Record<string, unknown>> | null>;
 }
 
+/**
+ * Recursively canonicalizes a snapshot value without mutating the input:
+ * - Object keys are sorted lexicographically at every depth.
+ * - Objects inside arrays are canonicalized while preserving array order.
+ * - `null` vs missing keys and `number` vs `string` distinctions are preserved.
+ */
+export function canonicalizeSnapshotValue(value: unknown): unknown {
+  if (value === null || value === undefined) {
+    return value === undefined ? undefined : null;
+  }
+
+  if (value instanceof Date) {
+    return { $date: value.toISOString() };
+  }
+
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      item === undefined ? null : canonicalizeSnapshotValue(item),
+    );
+  }
+
+  if (typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const sortedKeys = Object.keys(record).sort();
+    const out: Record<string, unknown> = {};
+    for (const key of sortedKeys) {
+      const raw = record[key];
+      if (raw === undefined) continue;
+      const canonical = canonicalizeSnapshotValue(raw);
+      if (canonical !== undefined) {
+        out[key] = canonical;
+      }
+    }
+    return out;
+  }
+
+  return value;
+}
+
+function canonicalSerialize(value: unknown): string {
+  return JSON.stringify(canonicalizeSnapshotValue(value));
+}
+
 function collectChangedFields(
   before: Readonly<Record<string, unknown>> | null,
   after: Readonly<Record<string, unknown>> | null,
@@ -54,7 +97,7 @@ function collectChangedFields(
           fieldPath,
         ),
       );
-    } else if (JSON.stringify(bVal) !== JSON.stringify(aVal)) {
+    } else if (canonicalSerialize(bVal) !== canonicalSerialize(aVal)) {
       changed.push(fieldPath);
     }
   }
@@ -68,9 +111,22 @@ function collectChangedFields(
 export function computeStateDiff(
   resourceName: string,
   resourceId: string,
-  before: Readonly<Record<string, unknown>> | null,
-  after: Readonly<Record<string, unknown>> | null,
+  beforeRaw: Readonly<Record<string, unknown>> | null,
+  afterRaw: Readonly<Record<string, unknown>> | null,
 ): StateDiff {
+  const before =
+    beforeRaw === null
+      ? null
+      : (canonicalizeSnapshotValue(beforeRaw) as Readonly<
+        Record<string, unknown>
+      >);
+  const after =
+    afterRaw === null
+      ? null
+      : (canonicalizeSnapshotValue(afterRaw) as Readonly<
+        Record<string, unknown>
+      >);
+
   const deleted = before !== null && after === null;
   const changedFields = collectChangedFields(before, after);
   const mutated = !deleted && changedFields.length > 0;

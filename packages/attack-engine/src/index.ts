@@ -50,7 +50,11 @@ export {
   type VerificationRunFactory,
 } from "./verifier/deterministic-verifier.js";
 
-export { computeStateDiff, type StateInspector } from "./verifier/state-inspector.js";
+export {
+  canonicalizeSnapshotValue,
+  computeStateDiff,
+  type StateInspector,
+} from "./verifier/state-inspector.js";
 
 export {
   DEFAULT_NONEXISTENT_RESOURCE_ID,

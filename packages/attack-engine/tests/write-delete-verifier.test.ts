@@ -454,5 +454,348 @@ describe("DeterministicVerifier write & delete verification", () => {
     ]);
     expect(snapFail.verdict).toBe("INCONCLUSIVE");
   });
+
+  it("does not return NOT_REPRODUCED when a 403 update response still mutates a protected field", async () => {
+    const make403MutatingUpdate = (runId: string): VerificationRunFactory => async () => {
+      const aliceId = `alice-403u-${runId}`;
+      const aliceCtrlId = `alice-403uc-${runId}`;
+      const bobId = `bob-403u-${runId}`;
+      const db = new Map<string, Record<string, unknown>>([
+        [aliceId, { _id: aliceId, ownerId: "alice", title: "Original" }],
+        [aliceCtrlId, { _id: aliceCtrlId, ownerId: "alice", title: "OriginalCtrl" }],
+        [bobId, { _id: bobId, ownerId: "bob", title: "Bob" }],
+      ]);
+
+      const { port } = await startServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+          const auth = req.headers.authorization;
+          const actor =
+            auth === "Bearer wd-alice-secret"
+              ? "alice"
+              : auth === "Bearer wd-bob-secret"
+                ? "bob"
+                : "anonymous";
+          if (actor === "anonymous") {
+            res.writeHead(401);
+            res.end();
+            return;
+          }
+          const id = req.url?.split("/").pop() ?? "";
+          const doc = db.get(id);
+          if (!doc) {
+            res.writeHead(404);
+            res.end();
+            return;
+          }
+          const body = chunks.length
+            ? (JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>)
+            : {};
+          if (doc.ownerId === actor) {
+            db.set(id, { ...doc, ...body });
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify(db.get(id)));
+            return;
+          }
+          // Bug: mutates DB even though it responds with HTTP 403
+          db.set(id, { ...doc, ...body });
+          res.writeHead(403, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Forbidden" }));
+        });
+      });
+
+      const executor = new ControlledHttpExecutor(makeSandbox(port), {
+        sessionProvider: makeSessions(),
+      });
+      activeExecutors.push(executor);
+
+      return {
+        runId,
+        executor,
+        aliceResource: { resourceName: "project", owner: "alice", resourceId: aliceId, canaries: [generateCanary("alice")] },
+        aliceControlResource: { resourceName: "project", owner: "alice", resourceId: aliceCtrlId, canaries: [generateCanary("alice-ctrl")] },
+        bobResource: { resourceName: "project", owner: "bob", resourceId: bobId, canaries: [generateCanary("bob")] },
+        stateInspector: {
+          async snapshotResource(_name, resourceId) {
+            const row = db.get(resourceId);
+            return row ? structuredClone(row) : null;
+          },
+        },
+      };
+    };
+
+    const verifier = new DeterministicVerifier();
+    const finding = await verifier.verifyRule(makeUpdateRule(), [
+      make403MutatingUpdate("r1"),
+      make403MutatingUpdate("r2"),
+    ]);
+    expect(finding.verdict).toBe("CONFIRMED");
+    expect(finding.verdict).not.toBe("NOT_REPRODUCED");
+  });
+
+  it("does not return NOT_REPRODUCED when a 403 delete response still deletes the record", async () => {
+    const make403DeletingRun = (runId: string): VerificationRunFactory => async () => {
+      const aliceId = `alice-403d-${runId}`;
+      const aliceCtrlId = `alice-403dc-${runId}`;
+      const bobId = `bob-403d-${runId}`;
+      const db = new Map<string, Record<string, unknown>>([
+        [aliceId, { _id: aliceId, ownerId: "alice", title: "A" }],
+        [aliceCtrlId, { _id: aliceCtrlId, ownerId: "alice", title: "AC" }],
+        [bobId, { _id: bobId, ownerId: "bob", title: "B" }],
+      ]);
+
+      const { port } = await startServer((req, res) => {
+        req.resume();
+        req.on("end", () => {
+          const auth = req.headers.authorization;
+          const actor =
+            auth === "Bearer wd-alice-secret"
+              ? "alice"
+              : auth === "Bearer wd-bob-secret"
+                ? "bob"
+                : "anonymous";
+          if (actor === "anonymous") {
+            res.writeHead(401);
+            res.end();
+            return;
+          }
+          const id = req.url?.split("/").pop() ?? "";
+          const doc = db.get(id);
+          if (!doc) {
+            res.writeHead(404);
+            res.end();
+            return;
+          }
+          if (doc.ownerId === actor) {
+            db.delete(id);
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ deleted: true }));
+            return;
+          }
+          // Bug: deletes record even though it responds with HTTP 403
+          db.delete(id);
+          res.writeHead(403, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Forbidden" }));
+        });
+      });
+
+      const executor = new ControlledHttpExecutor(makeSandbox(port), {
+        sessionProvider: makeSessions(),
+      });
+      activeExecutors.push(executor);
+
+      return {
+        runId,
+        executor,
+        aliceResource: { resourceName: "project", owner: "alice", resourceId: aliceId, canaries: [generateCanary("alice")] },
+        aliceControlResource: { resourceName: "project", owner: "alice", resourceId: aliceCtrlId, canaries: [generateCanary("alice-ctrl")] },
+        bobResource: { resourceName: "project", owner: "bob", resourceId: bobId, canaries: [generateCanary("bob")] },
+        stateInspector: {
+          async snapshotResource(_name, resourceId) {
+            const row = db.get(resourceId);
+            return row ? structuredClone(row) : null;
+          },
+        },
+      };
+    };
+
+    const verifier = new DeterministicVerifier();
+    const finding = await verifier.verifyRule(makeDeleteRule(), [
+      make403DeletingRun("r1"),
+      make403DeletingRun("r2"),
+    ]);
+    expect(finding.verdict).toBe("CONFIRMED");
+    expect(finding.verdict).not.toBe("NOT_REPRODUCED");
+  });
+
+  it("verifies nested protectedFields (meta.owner vs meta.notes)", async () => {
+    const makeNestedRun = (
+      runId: string,
+      mutateField: "owner" | "notes",
+    ): VerificationRunFactory => async () => {
+      const aliceId = `alice-nested-${runId}`;
+      const aliceCtrlId = `alice-nestedc-${runId}`;
+      const bobId = `bob-nested-${runId}`;
+      const db = new Map<string, Record<string, unknown>>([
+        [
+          aliceId,
+          { _id: aliceId, ownerId: "alice", meta: { owner: "alice", notes: "init" } },
+        ],
+        [
+          aliceCtrlId,
+          { _id: aliceCtrlId, ownerId: "alice", meta: { owner: "alice", notes: "init" } },
+        ],
+        [
+          bobId,
+          { _id: bobId, ownerId: "bob", meta: { owner: "bob", notes: "init" } },
+        ],
+      ]);
+
+      const { port } = await startServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+          const auth = req.headers.authorization;
+          const actor =
+            auth === "Bearer wd-alice-secret"
+              ? "alice"
+              : auth === "Bearer wd-bob-secret"
+                ? "bob"
+                : "anonymous";
+          if (actor === "anonymous") {
+            res.writeHead(401);
+            res.end();
+            return;
+          }
+          const id = req.url?.split("/").pop() ?? "";
+          const doc = db.get(id);
+          if (!doc) {
+            res.writeHead(404);
+            res.end();
+            return;
+          }
+          const meta = doc.meta as { owner: string; notes: string };
+          if (doc.ownerId === actor) {
+            db.set(id, { ...doc, meta: { ...meta, owner: `${actor}-updated`, notes: "owner-updated" } });
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify(db.get(id)));
+            return;
+          }
+          db.set(id, {
+            ...doc,
+            meta: {
+              ...meta,
+              ...(mutateField === "owner" ? { owner: "bob" } : { notes: "bob-note" }),
+            },
+          });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify(db.get(id)));
+        });
+      });
+
+      const executor = new ControlledHttpExecutor(makeSandbox(port), {
+        sessionProvider: makeSessions(),
+      });
+      activeExecutors.push(executor);
+
+      return {
+        runId,
+        executor,
+        aliceResource: { resourceName: "project", owner: "alice", resourceId: aliceId, canaries: [generateCanary("alice")] },
+        aliceControlResource: { resourceName: "project", owner: "alice", resourceId: aliceCtrlId, canaries: [generateCanary("alice-ctrl")] },
+        bobResource: { resourceName: "project", owner: "bob", resourceId: bobId, canaries: [generateCanary("bob")] },
+        stateInspector: {
+          async snapshotResource(_name, resourceId) {
+            const row = db.get(resourceId);
+            return row ? structuredClone(row) : null;
+          },
+        },
+      };
+    };
+
+    const verifier = new DeterministicVerifier();
+    const rule = makeUpdateRule({ protectedFields: ["meta.owner"] });
+
+    const ownerChanged = await verifier.verifyRule(rule, [
+      makeNestedRun("o1", "owner"),
+      makeNestedRun("o2", "owner"),
+    ]);
+    expect(ownerChanged.verdict).toBe("CONFIRMED");
+    expect(ownerChanged.runs[0]?.stateDiff?.changedFields).toEqual(["meta.owner"]);
+
+    const notesOnlyChanged = await verifier.verifyRule(rule, [
+      makeNestedRun("n1", "notes"),
+      makeNestedRun("n2", "notes"),
+    ]);
+    expect(notesOnlyChanged.verdict).toBe("INCONCLUSIVE");
+  });
+
+  it("detects null-to-missing and number-to-string protected-field transitions", async () => {
+    const makeTransitionRun = (
+      runId: string,
+      mode: "null-to-missing" | "number-to-string",
+    ): VerificationRunFactory => async () => {
+      const aliceId = `alice-tr-${runId}`;
+      const aliceCtrlId = `alice-trc-${runId}`;
+      const bobId = `bob-tr-${runId}`;
+      const initialField = mode === "null-to-missing" ? null : 100;
+      const db = new Map<string, Record<string, unknown>>([
+        [aliceId, { _id: aliceId, ownerId: "alice", protectedVal: initialField }],
+        [aliceCtrlId, { _id: aliceCtrlId, ownerId: "alice", protectedVal: initialField }],
+        [bobId, { _id: bobId, ownerId: "bob", protectedVal: initialField }],
+      ]);
+
+      const { port } = await startServer((req, res) => {
+        req.resume();
+        req.on("end", () => {
+          const auth = req.headers.authorization;
+          const actor =
+            auth === "Bearer wd-alice-secret"
+              ? "alice"
+              : auth === "Bearer wd-bob-secret"
+                ? "bob"
+                : "anonymous";
+          if (actor === "anonymous") {
+            res.writeHead(401);
+            res.end();
+            return;
+          }
+          const id = req.url?.split("/").pop() ?? "";
+          const doc = db.get(id);
+          if (!doc) {
+            res.writeHead(404);
+            res.end();
+            return;
+          }
+          if (mode === "null-to-missing") {
+            const next = { ...doc };
+            delete next.protectedVal;
+            db.set(id, next);
+          } else {
+            db.set(id, { ...doc, protectedVal: "100" });
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify(db.get(id)));
+        });
+      });
+
+      const executor = new ControlledHttpExecutor(makeSandbox(port), {
+        sessionProvider: makeSessions(),
+      });
+      activeExecutors.push(executor);
+
+      return {
+        runId,
+        executor,
+        aliceResource: { resourceName: "project", owner: "alice", resourceId: aliceId, canaries: [generateCanary("alice")] },
+        aliceControlResource: { resourceName: "project", owner: "alice", resourceId: aliceCtrlId, canaries: [generateCanary("alice-ctrl")] },
+        bobResource: { resourceName: "project", owner: "bob", resourceId: bobId, canaries: [generateCanary("bob")] },
+        stateInspector: {
+          async snapshotResource(_name, resourceId) {
+            const row = db.get(resourceId);
+            return row ? structuredClone(row) : null;
+          },
+        },
+      };
+    };
+
+    const verifier = new DeterministicVerifier();
+    const rule = makeUpdateRule({ protectedFields: ["protectedVal"] });
+
+    const nullToMissing = await verifier.verifyRule(rule, [
+      makeTransitionRun("nm1", "null-to-missing"),
+      makeTransitionRun("nm2", "null-to-missing"),
+    ]);
+    expect(nullToMissing.verdict).toBe("CONFIRMED");
+    expect(nullToMissing.runs[0]?.stateDiff?.changedFields).toEqual(["protectedVal"]);
+
+    const numToStr = await verifier.verifyRule(rule, [
+      makeTransitionRun("ns1", "number-to-string"),
+      makeTransitionRun("ns2", "number-to-string"),
+    ]);
+    expect(numToStr.verdict).toBe("CONFIRMED");
+    expect(numToStr.runs[0]?.stateDiff?.changedFields).toEqual(["protectedVal"]);
+  });
 });
 
