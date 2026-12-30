@@ -274,6 +274,23 @@ describe("TestMatrixPlanner", () => {
         ),
       ).toThrowError(AttackEngineError);
     }
+
+    // Rejects Alice/Bob ID collision
+    expect(() =>
+      planner.planOwnerOnlyReadMatrix(
+        makeRule(),
+        alice,
+        { ...bob, resourceId: "a1" },
+      ),
+    ).toThrowError(AttackEngineError);
+
+    // Rejects nonexistent ID collision with Alice or Bob
+    expect(() =>
+      planner.planOwnerOnlyReadMatrix(makeRule(), alice, bob, "a1"),
+    ).toThrowError(AttackEngineError);
+    expect(() =>
+      planner.planOwnerOnlyReadMatrix(makeRule(), alice, bob, "b1"),
+    ).toThrowError(AttackEngineError);
   });
 });
 
@@ -338,6 +355,352 @@ describe("DeterministicVerifier", () => {
       const f2 = await createCleanRunFactory(`r2-${label}`, b2);
       const finding = await verifier.verifyReadRule(makeRule(), [f1, f2]);
       expect(finding.verdict, label).toBe("INCONCLUSIVE");
+    }
+  });
+
+  it("executes runs sequentially, disposes Run 1 before Run 2, and short-circuits on INCONCLUSIVE", async () => {
+    const events: string[] = [];
+
+    const baseF1 = await createCleanRunFactory("seq-1", { vulnerable: true });
+    const baseF2 = await createCleanRunFactory("seq-2", { vulnerable: true });
+
+    const f1: VerificationRunFactory = async () => {
+      events.push("create-1");
+      const ctx = await baseF1();
+      return {
+        ...ctx,
+        dispose: async () => {
+          events.push("dispose-1");
+          await ctx.executor.dispose();
+        },
+      };
+    };
+
+    const f2: VerificationRunFactory = async () => {
+      events.push("create-2");
+      const ctx = await baseF2();
+      return {
+        ...ctx,
+        dispose: async () => {
+          events.push("dispose-2");
+          await ctx.executor.dispose();
+        },
+      };
+    };
+
+    const finding = await verifier.verifyReadRule(makeRule(), [f1, f2]);
+    expect(finding.verdict).toBe("CONFIRMED");
+    expect(events).toEqual(["create-1", "dispose-1", "create-2", "dispose-2"]);
+
+    // Short-circuits when Run 1 is INCONCLUSIVE
+    const shortEvents: string[] = [];
+    const incF1Base = await createCleanRunFactory("inc-1", {
+      failAliceControl: true,
+    });
+    const incF1: VerificationRunFactory = async () => {
+      shortEvents.push("create-1");
+      const ctx = await incF1Base();
+      return {
+        ...ctx,
+        dispose: () => {
+          shortEvents.push("dispose-1");
+        },
+      };
+    };
+    const neverF2: VerificationRunFactory = async () => {
+      shortEvents.push("create-2");
+      throw new Error("Should not be called");
+    };
+
+    const incFinding = await verifier.verifyReadRule(makeRule(), [
+      incF1,
+      neverF2,
+    ]);
+    expect(incFinding.verdict).toBe("INCONCLUSIVE");
+    expect(incFinding.runs).toHaveLength(1);
+    expect(shortEvents).toEqual(["create-1", "dispose-1"]);
+  });
+
+  it("handles exceptions and cleanup failures safely without leaking or erasing verdicts", async () => {
+    // 1. Run 1 throws during evaluation -> dispose still runs
+    let run1Disposed = false;
+    const throwingF1: VerificationRunFactory = async () => {
+      const ctx = await (await createCleanRunFactory("throw-1", {}))();
+      return {
+        ...ctx,
+        aliceResource: { ...ctx.aliceResource, resourceName: "wrong" },
+        dispose: () => {
+          run1Disposed = true;
+        },
+      };
+    };
+    const unusedF2 = await createCleanRunFactory("unused-2", {});
+    await expect(
+      verifier.verifyReadRule(makeRule(), [throwingF1, unusedF2]),
+    ).rejects.toThrowError(AttackEngineError);
+    expect(run1Disposed).toBe(true);
+
+    // 2. Run 1 cleanup fails -> fails closed to INCONCLUSIVE and skips Run 2
+    let f2Called = false;
+    const badCleanupF1Base = await createCleanRunFactory("bad-clean-1", {
+      vulnerable: true,
+    });
+    const badCleanupF1: VerificationRunFactory = async () => {
+      const ctx = await badCleanupF1Base();
+      return {
+        ...ctx,
+        dispose: () => {
+          throw new Error("disk busy");
+        },
+      };
+    };
+    const skippedF2: VerificationRunFactory = async () => {
+      f2Called = true;
+      return (await createCleanRunFactory("skip-2", {}))();
+    };
+    const cleanFailFinding = await verifier.verifyReadRule(makeRule(), [
+      badCleanupF1,
+      skippedF2,
+    ]);
+    expect(cleanFailFinding.verdict).toBe("INCONCLUSIVE");
+    expect(cleanFailFinding.diagnosticReason).toContain("Run 1 cleanup failed");
+    expect(f2Called).toBe(false);
+
+    // 3. Run 2 cleanup fails after evaluation -> preserves verdict and records warning
+    const okF1 = await createCleanRunFactory("ok-1", { vulnerable: true });
+    const badCleanF2Base = await createCleanRunFactory("bad-clean-2", {
+      vulnerable: true,
+    });
+    const badCleanF2: VerificationRunFactory = async () => {
+      const ctx = await badCleanF2Base();
+      return {
+        ...ctx,
+        dispose: () => {
+          throw new Error("teardown timeout");
+        },
+      };
+    };
+    const preservedFinding = await verifier.verifyReadRule(makeRule(), [
+      okF1,
+      badCleanF2,
+    ]);
+    expect(preservedFinding.verdict).toBe("CONFIRMED");
+    expect(preservedFinding.diagnosticReason).toContain("Cleanup warning");
+  });
+
+  it("rejects Bob canary collisions and cross-owner canary collisions across runs", async () => {
+    const makeCustomCanaryFactory = (
+      runId: string,
+      aliceCanary: string,
+      bobCanary: string,
+    ): VerificationRunFactory => {
+      return async () => {
+        const aliceId = `alice-${runId}`;
+        const bobId = `bob-${runId}`;
+        const { port } = await startServer((req, res) => {
+          const auth = req.headers.authorization;
+          if (!auth) {
+            res.writeHead(401);
+            res.end();
+            return;
+          }
+          if (req.url === `/api/projects/${aliceId}`) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ id: aliceId, title: aliceCanary }));
+            return;
+          }
+          if (req.url === `/api/projects/${bobId}`) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ id: bobId, title: bobCanary }));
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        });
+        const executor = new ControlledHttpExecutor(makeSandbox(port), {
+          sessionProvider: makeSessionProvider(),
+        });
+        activeExecutors.push(executor);
+        return {
+          runId,
+          executor,
+          aliceResource: {
+            resourceName: "project",
+            owner: "alice",
+            resourceId: aliceId,
+            canaries: [aliceCanary],
+          },
+          bobResource: {
+            resourceName: "project",
+            owner: "bob",
+            resourceId: bobId,
+            canaries: [bobCanary],
+          },
+        };
+      };
+    };
+
+    await expect(
+      verifier.verifyReadRule(makeRule(), [
+        makeCustomCanaryFactory("col-1", "alice-c1", "shared-bob-canary"),
+        makeCustomCanaryFactory("col-2", "alice-c2", "shared-bob-canary"),
+      ]),
+    ).rejects.toThrowError(/disjoint/);
+
+    await expect(
+      verifier.verifyReadRule(makeRule(), [
+        makeCustomCanaryFactory("col-3", "shared-cross-canary", "bob-c1"),
+        makeCustomCanaryFactory("col-4", "alice-c4", "shared-cross-canary"),
+      ]),
+    ).rejects.toThrowError(/disjoint/);
+  });
+
+  it("handles truncated, partial-canary, empty, and malformed JSON attack responses safely", async () => {
+    // 1. Truncated attack response -> INCONCLUSIVE with explicit truncation message
+    const makeTruncatedRun = (runId: string): VerificationRunFactory => {
+      return async () => {
+        const aliceCanary = generateCanary("alice");
+        const bobCanary = generateCanary("bob");
+        const aliceId = `alice-${runId}`;
+        const bobId = `bob-${runId}`;
+
+        const { port } = await startServer((req, res) => {
+          const auth = req.headers.authorization;
+          if (!auth) {
+            res.writeHead(401);
+            res.end();
+            return;
+          }
+          if (req.url === `/api/projects/${aliceId}`) {
+            if (auth === "Bearer tok-alice-secret") {
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(JSON.stringify({ id: aliceId, title: aliceCanary }));
+              return;
+            }
+            // Oversized response where canary is past maxResponseBytes
+            res.writeHead(200, { "content-type": "text/plain" });
+            res.end(`${"X".repeat(200)}${aliceCanary}`);
+            return;
+          }
+          if (req.url === `/api/projects/${bobId}`) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ id: bobId, title: bobCanary }));
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        });
+
+        const executor = new ControlledHttpExecutor(makeSandbox(port), {
+          maxResponseBytes: 120,
+          sessionProvider: makeSessionProvider(),
+        });
+        activeExecutors.push(executor);
+
+        return {
+          runId,
+          executor,
+          aliceResource: {
+            resourceName: "project",
+            owner: "alice",
+            resourceId: aliceId,
+            canaries: [aliceCanary],
+          },
+          bobResource: {
+            resourceName: "project",
+            owner: "bob",
+            resourceId: bobId,
+            canaries: [bobCanary],
+          },
+        };
+      };
+    };
+
+    const truncFinding = await verifier.verifyReadRule(makeRule(), [
+      makeTruncatedRun("trunc-1"),
+      makeTruncatedRun("trunc-2"),
+    ]);
+    expect(truncFinding.verdict).toBe("INCONCLUSIVE");
+    expect(truncFinding.diagnosticReason).toContain("truncated");
+
+    // 2. Partial canary, empty body, and malformed JSON -> never CONFIRMED
+    const makeEdgeAttackRun = (
+      runId: string,
+      mode: "partial" | "empty" | "malformed",
+    ): VerificationRunFactory => {
+      return async () => {
+        const aliceCanary = generateCanary("alice");
+        const bobCanary = generateCanary("bob");
+        const aliceId = `alice-${runId}`;
+        const bobId = `bob-${runId}`;
+
+        const { port } = await startServer((req, res) => {
+          const auth = req.headers.authorization;
+          if (!auth) {
+            res.writeHead(401);
+            res.end();
+            return;
+          }
+          if (req.url === `/api/projects/${aliceId}`) {
+            if (auth === "Bearer tok-alice-secret") {
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(JSON.stringify({ id: aliceId, title: aliceCanary }));
+              return;
+            }
+            if (mode === "partial") {
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(JSON.stringify({ title: aliceCanary.slice(0, 12) }));
+              return;
+            }
+            if (mode === "empty") {
+              res.writeHead(200);
+              res.end();
+              return;
+            }
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end("{not-valid-json");
+            return;
+          }
+          if (req.url === `/api/projects/${bobId}`) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ id: bobId, title: bobCanary }));
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        });
+
+        const executor = new ControlledHttpExecutor(makeSandbox(port), {
+          sessionProvider: makeSessionProvider(),
+        });
+        activeExecutors.push(executor);
+
+        return {
+          runId,
+          executor,
+          aliceResource: {
+            resourceName: "project",
+            owner: "alice",
+            resourceId: aliceId,
+            canaries: [aliceCanary],
+          },
+          bobResource: {
+            resourceName: "project",
+            owner: "bob",
+            resourceId: bobId,
+            canaries: [bobCanary],
+          },
+        };
+      };
+    };
+
+    for (const mode of ["partial", "empty", "malformed"] as const) {
+      const f = await verifier.verifyReadRule(makeRule(), [
+        makeEdgeAttackRun(`e1-${mode}`, mode),
+        makeEdgeAttackRun(`e2-${mode}`, mode),
+      ]);
+      expect(f.verdict, mode).toBe("INCONCLUSIVE");
+      expect(f.canaryMatched).toBe(false);
     }
   });
 });

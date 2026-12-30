@@ -69,6 +69,24 @@ export class TestMatrixPlanner {
       );
     }
 
+    if (aliceResource.resourceId === bobResource.resourceId) {
+      throw new AttackEngineError(
+        "INVALID_CONFIG",
+        "Alice and Bob resources must not share the same resource ID",
+      );
+    }
+
+    if (
+      nonexistentId.trim().length === 0 ||
+      nonexistentId === aliceResource.resourceId ||
+      nonexistentId === bobResource.resourceId
+    ) {
+      throw new AttackEngineError(
+        "INVALID_CONFIG",
+        "Nonexistent resource ID must be non-empty and distinct from Alice and Bob resource IDs",
+      );
+    }
+
     const alicePath = substitutePathId(
       validRule.pathTemplate,
       aliceResource.resourceId,

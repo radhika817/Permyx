@@ -41,9 +41,38 @@ export function generateCanary(prefix = "permyx_canary"): string {
   return `${prefix}_${randomBytes(12).toString("hex")}`;
 }
 
+function hasExplicitCanaryPlaceholder(value: unknown): boolean {
+  if (typeof value === "string") {
+    return value.includes("{{canary}}") || value.startsWith("CANARY_");
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => hasExplicitCanaryPlaceholder(item));
+  }
+  if (value !== null && typeof value === "object") {
+    for (const [key, val] of Object.entries(
+      value as Record<string, unknown>,
+    )) {
+      if (DANGEROUS_KEYS.has(key)) {
+        throw new AttackEngineError(
+          "SEEDING_FAILED",
+          `Disallowed key '${key}' in seed payload`,
+        );
+      }
+      if (hasExplicitCanaryPlaceholder(val)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Deep-clones a seed record and injects cryptographically random canaries
  * without mutating the original configuration object.
+ *
+ * If explicit `{{canary}}` or `CANARY_` placeholders exist anywhere in the
+ * payload, only those placeholders are replaced. Otherwise, a fallback canary
+ * is injected into the first eligible top-level string field (or `permyxCanary`).
  */
 export function injectCanaries(
   seedRecord: Readonly<Record<string, unknown>>,
@@ -51,27 +80,26 @@ export function injectCanaries(
   readonly payload: Record<string, unknown>;
   readonly canaries: readonly string[];
 } {
+  const hasExplicit = hasExplicitCanaryPlaceholder(seedRecord);
   const canaries: string[] = [];
-  let injectedIntoString = false;
+  let injectedFallback = false;
 
-  function cloneAndInject(value: unknown, isTopLevel: boolean): unknown {
+  function cloneAndInject(value: unknown, isTopLevelField: boolean): unknown {
     if (typeof value === "string") {
       if (value.includes("{{canary}}")) {
         const canary = generateCanary();
         canaries.push(canary);
-        injectedIntoString = true;
         return value.replaceAll("{{canary}}", canary);
       }
       if (value.startsWith("CANARY_")) {
         const canary = generateCanary();
         canaries.push(canary);
-        injectedIntoString = true;
         return canary;
       }
-      if (isTopLevel && !injectedIntoString) {
+      if (!hasExplicit && isTopLevelField && !injectedFallback) {
         const canary = generateCanary();
         canaries.push(canary);
-        injectedIntoString = true;
+        injectedFallback = true;
         return `${value} [${canary}]`;
       }
       return value;
@@ -83,6 +111,7 @@ export function injectCanaries(
 
     if (value !== null && typeof value === "object") {
       const out: Record<string, unknown> = {};
+      const isRootObject = value === seedRecord;
       for (const [key, val] of Object.entries(
         value as Record<string, unknown>,
       )) {
@@ -92,7 +121,7 @@ export function injectCanaries(
             `Disallowed key '${key}' in seed payload`,
           );
         }
-        out[key] = cloneAndInject(val, isTopLevel);
+        out[key] = cloneAndInject(val, isRootObject);
       }
       return out;
     }
@@ -100,7 +129,7 @@ export function injectCanaries(
     return value;
   }
 
-  const payload = cloneAndInject(seedRecord, true) as Record<string, unknown>;
+  const payload = cloneAndInject(seedRecord, false) as Record<string, unknown>;
 
   if (canaries.length === 0) {
     const canary = generateCanary();
@@ -166,12 +195,23 @@ export function extractResourceId(body: unknown, idField: string): string {
 
 /**
  * In-memory registry associating seeded resource IDs with owners and canaries.
- * Never stores passwords or session tokens.
+ * Rejects duplicate resource IDs for the same resource name and never stores secrets.
  */
 export class SeededResourceRegistry {
   private readonly entries: SeededResource[] = [];
 
   register(entry: SeededResource): void {
+    const duplicate = this.entries.some(
+      (existing) =>
+        existing.resourceName === entry.resourceName &&
+        existing.resourceId === entry.resourceId,
+    );
+    if (duplicate) {
+      throw new AttackEngineError(
+        "SEEDING_FAILED",
+        `Duplicate resource ID '${entry.resourceId}' for resource '${entry.resourceName}'`,
+      );
+    }
     this.entries.push(entry);
   }
 
@@ -278,4 +318,3 @@ export class ResourceSeeder {
     }
   }
 }
-

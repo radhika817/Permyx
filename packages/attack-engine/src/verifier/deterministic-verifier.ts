@@ -23,6 +23,7 @@ export interface VerificationRunContext {
   readonly bobResource: SeededResource;
   readonly nonexistentId?: string;
   readonly stateInspector?: StateInspector;
+  readonly dispose?: () => Promise<void> | void;
 }
 
 export type VerificationRunFactory = () => Promise<VerificationRunContext>;
@@ -56,26 +57,73 @@ function findMatchedCanaries(
   );
 }
 
-function hasDistinctCanaries(
+function assertDistinctCleanRuns(
   run1: VerificationRunContext,
   run2: VerificationRunContext,
-): boolean {
+): void {
   if (run1.runId === run2.runId) {
-    return false;
+    throw new AttackEngineError(
+      "INVALID_CONFIG",
+      "Reproducibility verification requires distinct runIds across runs",
+    );
   }
-  const set1 = new Set(run1.aliceResource.canaries);
-  for (const c of run2.aliceResource.canaries) {
-    if (set1.has(c)) {
-      return false;
-    }
+
+  const r1Alice = run1.aliceResource.canaries;
+  const r1Bob = run1.bobResource.canaries;
+  const r2Alice = run2.aliceResource.canaries;
+  const r2Bob = run2.bobResource.canaries;
+
+  if (
+    r1Alice.length === 0 ||
+    r1Bob.length === 0 ||
+    r2Alice.length === 0 ||
+    r2Bob.length === 0
+  ) {
+    throw new AttackEngineError(
+      "INVALID_CONFIG",
+      "Both runs must include non-empty Alice and Bob canary sets",
+    );
   }
-  return run1.aliceResource.canaries.length > 0 && run2.aliceResource.canaries.length > 0;
+
+  const hasOverlap = (a: readonly string[], b: readonly string[]): boolean => {
+    const setA = new Set(a);
+    return b.some((item) => setA.has(item));
+  };
+
+  if (
+    hasOverlap(r1Alice, r2Alice) ||
+    hasOverlap(r1Bob, r2Bob) ||
+    hasOverlap(r1Alice, r1Bob) ||
+    hasOverlap(r2Alice, r2Bob) ||
+    hasOverlap(r1Alice, r2Bob) ||
+    hasOverlap(r1Bob, r2Alice)
+  ) {
+    throw new AttackEngineError(
+      "INVALID_CONFIG",
+      "Canaries must be strictly disjoint across owners and verification runs",
+    );
+  }
+}
+
+async function safeDispose(
+  ctx: VerificationRunContext,
+): Promise<string | undefined> {
+  if (!ctx.dispose) {
+    return undefined;
+  }
+  try {
+    await ctx.dispose();
+    return undefined;
+  } catch (err) {
+    return err instanceof Error ? err.message : "Unknown cleanup failure";
+  }
 }
 
 /**
- * Deterministic BOLA verifier. Evaluates control checks before attack cases,
- * requires canary disclosure (never HTTP status alone), enforces rule approval
- * for CONFIRMED findings, and requires two independent clean-state runs.
+ * Deterministic BOLA verifier. Executes two independent clean-state runs
+ * sequentially (disposing Run 1 before creating Run 2 and short-circuiting on
+ * INCONCLUSIVE), executes controls before attack cases, requires canary
+ * disclosure (never HTTP status alone), and enforces rule approval for CONFIRMED.
  */
 export class DeterministicVerifier {
   private readonly planner = new TestMatrixPlanner();
@@ -85,26 +133,64 @@ export class DeterministicVerifier {
     runFactories: readonly [VerificationRunFactory, VerificationRunFactory],
   ): Promise<VerificationFinding> {
     const ctx1 = await runFactories[0]();
-    const ctx2 = await runFactories[1]();
+    let run1: VerificationRunResult;
+    let dispose1Error: string | undefined;
 
-    if (!hasDistinctCanaries(ctx1, ctx2)) {
-      throw new AttackEngineError(
-        "INVALID_CONFIG",
-        "Reproducibility verification requires two independent runs with distinct runIds and unique canaries",
-      );
+    try {
+      run1 = await this.evaluateSingleRun(rule, ctx1);
+    } finally {
+      dispose1Error = await safeDispose(ctx1);
     }
 
-    const run1 = await this.evaluateSingleRun(rule, ctx1);
-    const run2 = await this.evaluateSingleRun(rule, ctx2);
+    if (dispose1Error !== undefined) {
+      return {
+        ruleId: rule.id,
+        resource: rule.resource,
+        action: rule.action,
+        verdict: "INCONCLUSIVE",
+        diagnosticReason: `Run 1 cleanup failed (${dispose1Error}); aborting before Run 2 to preserve clean-state isolation`,
+        canaryMatched: false,
+        matchedCanaries: [],
+        runs: [run1],
+      };
+    }
+
+    if (run1.verdict === "INCONCLUSIVE") {
+      return {
+        ruleId: rule.id,
+        resource: rule.resource,
+        action: rule.action,
+        verdict: "INCONCLUSIVE",
+        diagnosticReason: run1.diagnosticReason,
+        canaryMatched: false,
+        matchedCanaries: [],
+        runs: [run1],
+      };
+    }
+
+    const ctx2 = await runFactories[1]();
+    let run2: VerificationRunResult;
+    let dispose2Error: string | undefined;
+
+    try {
+      assertDistinctCleanRuns(ctx1, ctx2);
+      run2 = await this.evaluateSingleRun(rule, ctx2);
+    } finally {
+      dispose2Error = await safeDispose(ctx2);
+    }
 
     const combined = this.combineRunVerdicts(rule, run1, run2);
+    const diagnosticReason =
+      dispose2Error !== undefined
+        ? `${combined.diagnosticReason} [Cleanup warning: ${dispose2Error}]`
+        : combined.diagnosticReason;
 
     return {
       ruleId: rule.id,
       resource: rule.resource,
       action: rule.action,
       verdict: combined.verdict,
-      diagnosticReason: combined.diagnosticReason,
+      diagnosticReason,
       canaryMatched: run1.canaryMatched && run2.canaryMatched,
       matchedCanaries: [
         ...new Set([...run1.matchedCanaries, ...run2.matchedCanaries]),
@@ -186,9 +272,12 @@ export class DeterministicVerifier {
       };
     }
 
+    const attackEvidence = attackResult.evidenceRecord as
+      | HttpEvidenceRecord
+      | undefined;
+
     const matchedCanaries = findMatchedCanaries(
-      (attackResult.evidenceRecord as HttpEvidenceRecord | undefined)?.response
-        .body,
+      attackEvidence?.response.body,
       ctx.aliceResource.canaries,
     );
     const canaryMatched = matchedCanaries.length > 0;
@@ -205,6 +294,21 @@ export class DeterministicVerifier {
           : "Unauthorized access reproduced, but access rule is not approved",
         canaryMatched: true,
         matchedCanaries,
+        aliceResourceId: ctx.aliceResource.resourceId,
+        bobResourceId: ctx.bobResource.resourceId,
+        cases: executedCases,
+        stateDiff,
+      };
+    }
+
+    if (attackEvidence?.response.bodyTruncated) {
+      return {
+        runId: ctx.runId,
+        verdict: "INCONCLUSIVE",
+        diagnosticReason:
+          "Attack response body was truncated before canary absence could be verified",
+        canaryMatched: false,
+        matchedCanaries: [],
         aliceResourceId: ctx.aliceResource.resourceId,
         bobResourceId: ctx.bobResource.resourceId,
         cases: executedCases,
@@ -351,7 +455,9 @@ export class DeterministicVerifier {
       kind: spec.kind,
       actor: spec.actor,
       expectedOutcome: spec.expectedOutcome,
-      passed: (status === 401 || status === 403 || status === 404) && matched.length === 0,
+      passed:
+        (status === 401 || status === 403 || status === 404) &&
+        matched.length === 0,
       status,
       canaryMatched: matched.length > 0,
       diagnosticReason: `Attack returned status ${status} (canaryMatched=${matched.length > 0})`,
@@ -395,4 +501,3 @@ export class DeterministicVerifier {
     };
   }
 }
-
