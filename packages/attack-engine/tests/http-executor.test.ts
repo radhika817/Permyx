@@ -389,4 +389,71 @@ describe("ControlledHttpExecutor", () => {
     expect(activeResult.response.status).toBe(200);
     await disposePromise;
   });
+
+  it("restricts setSessionProvider() when requests are active, queued, or executor is disposed", async () => {
+    let releaseFirst: (() => void) | undefined;
+    let markEntered: (() => void) | undefined;
+    const entered = new Promise<void>((resolve) => {
+      markEntered = resolve;
+    });
+
+    let requestCount = 0;
+    const { port } = await startTestServer((_req, res) => {
+      requestCount += 1;
+      if (requestCount === 1) {
+        markEntered?.();
+        releaseFirst = () => {
+          res.writeHead(200);
+          res.end("ok");
+        };
+        return;
+      }
+      res.writeHead(200);
+      res.end("ok");
+    });
+
+    const executor = new ControlledHttpExecutor(makeReadySandbox(port), {
+      concurrencyLimit: 1,
+    });
+    const dummyProvider = {
+      async getSession() {
+        return undefined;
+      },
+    };
+
+    // Allowed before any requests start
+    expect(() => executor.setSessionProvider(dummyProvider)).not.toThrow();
+
+    const activeReq = executor.execute({
+      actor: "alice",
+      method: "GET",
+      path: "/api/one",
+    });
+    await entered;
+
+    // Rejected while active
+    expect(() => executor.setSessionProvider(dummyProvider)).toThrowError(
+      /active or queued/,
+    );
+
+    const queuedReq = executor.execute({
+      actor: "bob",
+      method: "GET",
+      path: "/api/two",
+    });
+
+    // Rejected while queued
+    expect(() => executor.setSessionProvider(dummyProvider)).toThrowError(
+      /active or queued/,
+    );
+
+    releaseFirst?.();
+    await activeReq;
+    await queuedReq;
+
+    await executor.dispose();
+    expect(() => executor.setSessionProvider(dummyProvider)).toThrowError(
+      /after executor disposal/,
+    );
+  });
 });

@@ -55,6 +55,10 @@ export class SessionManager implements SessionProvider {
   private readonly ttlMs?: number;
   private readonly ignoreDuplicateRegistration: boolean;
   private readonly sessions = new Map<AuthActor, StoredSession>();
+  private readonly inFlightAuth = new Map<
+    AuthActor,
+    Promise<readonly HttpEvidenceRecord[]>
+  >();
 
   constructor(options: SessionManagerOptions) {
     this.config = options.config;
@@ -70,7 +74,27 @@ export class SessionManager implements SessionProvider {
     return [...aliceEvidence, ...bobEvidence];
   }
 
-  async authenticateActor(
+  /**
+   * Authenticates `actor` (register + login). Concurrent calls for the same
+   * actor are deduplicated to share a single in-flight authentication attempt,
+   * while Alice and Bob remain independent and may authenticate concurrently.
+   */
+  authenticateActor(
+    actor: AuthActor,
+  ): Promise<readonly HttpEvidenceRecord[]> {
+    const existing = this.inFlightAuth.get(actor);
+    if (existing) {
+      return existing;
+    }
+
+    const authPromise = this.performAuthenticateActor(actor).finally(() => {
+      this.inFlightAuth.delete(actor);
+    });
+    this.inFlightAuth.set(actor, authPromise);
+    return authPromise;
+  }
+
+  private async performAuthenticateActor(
     actor: AuthActor,
   ): Promise<readonly HttpEvidenceRecord[]> {
     // Invalidate any prior session so failed re-authentication never retains stale tokens.

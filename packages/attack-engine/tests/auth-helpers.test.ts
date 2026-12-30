@@ -156,5 +156,60 @@ describe("auth token extraction", () => {
       ),
     ).toThrowError(/truncated/);
   });
+
+  it("rejects non-string JSON tokens and tokens containing ASCII control characters", () => {
+    for (const nonString of [12345, { nested: "tok" }, ["tok"], true, null]) {
+      expect(() =>
+        extractAuthToken(
+          {
+            status: 200,
+            headers: {},
+            body: { token: nonString },
+            bodyTruncated: false,
+          },
+          { source: "body", path: "token" },
+        ),
+      ).toThrowError(AttackEngineError);
+    }
+
+    const controlTokens = ["tok\r\nX-Injected: 1", "tok\u0000null", "tok\u007fdel"];
+    for (const badToken of controlTokens) {
+      expect(() =>
+        extractAuthToken(
+          {
+            status: 200,
+            headers: {},
+            body: { token: badToken },
+            bodyTruncated: false,
+          },
+          { source: "body", path: "token" },
+        ),
+      ).toThrowError(/control characters/);
+
+      expect(() =>
+        extractAuthToken(
+          {
+            status: 200,
+            headers: { "x-token": badToken },
+            body: null,
+            bodyTruncated: false,
+          },
+          { source: "header", path: "x-token" },
+        ),
+      ).toThrowError(/control characters/);
+
+      expect(() =>
+        extractAuthToken(
+          {
+            status: 200,
+            headers: { "set-cookie": `sid=${badToken}; HttpOnly` },
+            body: null,
+            bodyTruncated: false,
+          },
+          { source: "cookie", path: "sid" },
+        ),
+      ).toThrowError(/control characters/);
+    }
+  });
 });
 

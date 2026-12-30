@@ -370,5 +370,108 @@ describe("SessionManager & ControlledHttpExecutor auth integration", () => {
       code: "AUTH_TOKEN_EXTRACTION_FAILED",
     });
   });
+
+  it("deduplicates concurrent authenticateActor('alice') calls and preserves final valid session", async () => {
+    let loginCount = 0;
+    let releaseLogin: (() => void) | undefined;
+    const loginGate = new Promise<void>((resolve) => {
+      releaseLogin = resolve;
+    });
+
+    const { port } = await startServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        if (req.url === "/api/auth/register") {
+          res.writeHead(201);
+          res.end();
+          return;
+        }
+        if (req.url === "/api/auth/login") {
+          loginCount += 1;
+          void loginGate.then(() => {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ token: "dedup-alice-token" }));
+          });
+          return;
+        }
+        res.writeHead(200);
+        res.end();
+      });
+    });
+
+    const config = loadConfig();
+    const executor = new ControlledHttpExecutor(makeSandbox(port));
+    activeExecutors.push(executor);
+    const sessions = new SessionManager({ config, executor });
+
+    const p1 = sessions.authenticateActor("alice");
+    const p2 = sessions.authenticateActor("alice");
+    releaseLogin?.();
+
+    const [ev1, ev2] = await Promise.all([p1, p2]);
+    expect(loginCount).toBe(1);
+    expect(ev1).toEqual(ev2);
+
+    const session = await sessions.getSession("alice");
+    expect(session?.headers.authorization).toBe("Bearer dedup-alice-token");
+  });
+
+  it("rejects 409 when ignoreDuplicateRegistration is false and supports header-source login end-to-end", async () => {
+    const seenHeaders: Array<string | undefined> = [];
+
+    const { port } = await startServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        if (req.url === "/api/auth/register") {
+          res.writeHead(409);
+          res.end();
+          return;
+        }
+        if (req.url === "/api/auth/login") {
+          res.writeHead(200, { "x-session-token": "Bearer hdr-tok-555" });
+          res.end();
+          return;
+        }
+        seenHeaders.push(req.headers["x-api-token"] as string | undefined);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end('{"ok":true}');
+      });
+    });
+
+    const headerConfig = loadConfig((yaml) =>
+      yaml.replace(
+        "source: body\n      path: token\n      headerName: Authorization\n      scheme: Bearer",
+        "source: header\n      path: x-session-token\n      headerName: X-API-Token\n      scheme: Bearer",
+      ),
+    );
+
+    const executor = new ControlledHttpExecutor(makeSandbox(port));
+    activeExecutors.push(executor);
+
+    const strictSessions = new SessionManager({
+      config: headerConfig,
+      executor,
+      ignoreDuplicateRegistration: false,
+    });
+    await expect(strictSessions.authenticateActor("alice")).rejects.toMatchObject({
+      code: "AUTH_REGISTRATION_FAILED",
+    });
+
+    const permissiveSessions = new SessionManager({
+      config: headerConfig,
+      executor,
+      ignoreDuplicateRegistration: true,
+    });
+    executor.setSessionProvider(permissiveSessions);
+
+    await permissiveSessions.authenticateActor("alice");
+    await executor.execute({
+      actor: "alice",
+      method: "GET",
+      path: "/api/resource",
+    });
+
+    expect(seenHeaders).toEqual(["Bearer hdr-tok-555"]);
+  });
 });
 

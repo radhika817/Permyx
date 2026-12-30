@@ -136,9 +136,22 @@ function extractFromCookie(
   );
 }
 
+function validateExtractedToken(
+  token: string,
+  source: TokenExtractionConfig["source"],
+): string {
+  if (token.trim().length === 0 || /[\x00-\x1f\x7f]/.test(token)) {
+    throw new AttackEngineError(
+      "AUTH_TOKEN_EXTRACTION_FAILED",
+      `Extracted token from '${source}' contains invalid or control characters`,
+    );
+  }
+  return token;
+}
+
 /**
  * Extracts a non-empty string session token from a raw authentication response.
- * Never includes raw response content in error messages.
+ * Rejects ASCII control characters and never includes raw response content in errors.
  */
 export function extractAuthToken(
   response: RawAuthResponse,
@@ -151,17 +164,23 @@ export function extractAuthToken(
     );
   }
 
+  let token: string;
   switch (extraction.source) {
     case "body":
-      return extractFromBody(response.body, extraction.path);
+      token = extractFromBody(response.body, extraction.path);
+      break;
     case "header":
-      return extractFromHeader(
+      token = extractFromHeader(
         response.headers,
         extraction.path,
         extraction.scheme,
       );
+      break;
     case "cookie":
-      return extractFromCookie(response.headers, extraction.path);
+      token = extractFromCookie(response.headers, extraction.path);
+      break;
   }
+
+  return validateExtractedToken(token, extraction.source);
 }
 

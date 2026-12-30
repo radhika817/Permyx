@@ -150,6 +150,18 @@ export class ControlledHttpExecutor {
   }
 
   setSessionProvider(provider: SessionProvider | undefined): void {
+    if (this.disposed) {
+      throw new AttackEngineError(
+        "EXECUTOR_DISPOSED",
+        "Cannot change sessionProvider after executor disposal",
+      );
+    }
+    if (this.activeRequests > 0 || this.waitQueue.length > 0) {
+      throw new AttackEngineError(
+        "INVALID_CONFIG",
+        "Cannot change sessionProvider while requests are active or queued",
+      );
+    }
     this.sessionProvider = provider;
   }
 
