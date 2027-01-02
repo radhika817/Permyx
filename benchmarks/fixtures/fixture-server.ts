@@ -13,6 +13,65 @@ export interface RunningBenchmarkFixture {
 
 const NOTE_ALLOWED_UPDATE_FIELDS = new Set(["title", "content", "canaryTag"]);
 
+export function buildBenchmarkPermyxConfig(
+  pair: BenchmarkFixturePair,
+  variant: "vulnerable" | "secure",
+  port: number,
+  healthPath = "/health",
+): PermyxConfig {
+  return {
+    schemaVersion: 1,
+    target: { name: `${pair.id}-${variant}`, version: "0.1.0", port },
+    setup: { installCommand: "pnpm install", startCommand: "node app.mjs" },
+    healthCheck: { method: "GET", path: healthPath, timeoutMs: 5000 },
+    auth: {
+      register: {
+        method: "POST",
+        path: "/api/auth/register",
+        payloadTemplate: { email: "{{email}}", password: "{{password}}" },
+      },
+      login: {
+        method: "POST",
+        path: "/api/auth/login",
+        payloadTemplate: { email: "{{email}}", password: "{{password}}" },
+        tokenExtraction: {
+          source: "body",
+          path: "token",
+          headerName: "Authorization",
+          scheme: "Bearer",
+        },
+      },
+    },
+    identities: {
+      alice: {
+        email: "alice@benchmark.test",
+        password: "alice-benchmark-password",
+      },
+      bob: {
+        email: "bob@benchmark.test",
+        password: "bob-benchmark-password",
+      },
+    },
+    resources: [
+      {
+        name: pair.resource,
+        endpoint: {
+          create: { method: "POST", path: pair.routePrefix },
+          idField: "_id",
+        },
+        ownerField: pair.ownerField,
+        seed: {
+          alice: [
+            { title: "Alice Primary Resource", canaryTag: "CANARY_ALICE_1" },
+            { title: "Alice Control Resource", canaryTag: "CANARY_ALICE_2" },
+          ],
+          bob: [{ title: "Bob Resource", canaryTag: "CANARY_BOB_1" }],
+        },
+      },
+    ],
+  };
+}
+
 /**
  * Starts an isolated, self-contained fixture HTTP server + in-memory document
  * store for a benchmark pair in either `vulnerable` or `secure` mode.
@@ -226,57 +285,7 @@ export async function startBenchmarkFixture(
   const addr = server.address();
   if (!addr || typeof addr === "string") throw new Error("Expected port");
 
-  const config: PermyxConfig = {
-    schemaVersion: 1,
-    target: { name: `${pair.id}-${variant}`, version: "0.1.0", port: addr.port },
-    setup: { installCommand: "pnpm install", startCommand: "node server.js" },
-    healthCheck: { method: "GET", path: "/health", timeoutMs: 5000 },
-    auth: {
-      register: {
-        method: "POST",
-        path: "/api/auth/register",
-        payloadTemplate: { email: "{{email}}", password: "{{password}}" },
-      },
-      login: {
-        method: "POST",
-        path: "/api/auth/login",
-        payloadTemplate: { email: "{{email}}", password: "{{password}}" },
-        tokenExtraction: {
-          source: "body",
-          path: "token",
-          headerName: "Authorization",
-          scheme: "Bearer",
-        },
-      },
-    },
-    identities: {
-      alice: {
-        email: "alice@benchmark.test",
-        password: "alice-benchmark-password",
-      },
-      bob: {
-        email: "bob@benchmark.test",
-        password: "bob-benchmark-password",
-      },
-    },
-    resources: [
-      {
-        name: pair.resource,
-        endpoint: {
-          create: { method: "POST", path: pair.routePrefix },
-          idField: "_id",
-        },
-        ownerField: pair.ownerField,
-        seed: {
-          alice: [
-            { title: "Alice Primary Resource", canaryTag: "CANARY_ALICE_1" },
-            { title: "Alice Control Resource", canaryTag: "CANARY_ALICE_2" },
-          ],
-          bob: [{ title: "Bob Resource", canaryTag: "CANARY_BOB_1" }],
-        },
-      },
-    ],
-  };
+  const config = buildBenchmarkPermyxConfig(pair, variant, addr.port, "/health");
 
   const stateInspector: StateInspector = {
     async snapshotResource(resourceName, resourceId) {

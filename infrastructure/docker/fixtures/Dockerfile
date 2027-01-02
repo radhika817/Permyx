@@ -4,12 +4,15 @@ FROM node:24-alpine3.21
 
 WORKDIR /app
 
+COPY package.json ./
+RUN npm install --omit=dev --no-audit --no-fund
+
+COPY app.mjs ./
+
 # Run as the built-in non-root 'node' user (UID 1000 / GID 1000).
 RUN chown -R node:node /app
 USER node
 
 ENV NODE_ENV=production
 
-# Fixture source and startup are mounted or copied by trusted fixture builds.
-CMD ["node", "--version"]
-
+CMD ["node", "app.mjs"]
