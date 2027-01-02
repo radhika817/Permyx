@@ -94,6 +94,60 @@ function hasProtectedMutation(
   });
 }
 
+function resolveFieldPath(
+  obj: Readonly<Record<string, unknown>> | null,
+  path: string,
+): unknown {
+  if (!obj) return undefined;
+  const segments = path.split(".");
+  let current: unknown = obj;
+  for (const seg of segments) {
+    if (
+      current === null ||
+      typeof current !== "object" ||
+      Array.isArray(current) ||
+      !Object.hasOwn(current, seg)
+    ) {
+      return undefined;
+    }
+    current = (current as Record<string, unknown>)[seg];
+  }
+  return current;
+}
+
+function containsUnkeyedRedaction(val: unknown): boolean {
+  if (val === "[REDACTED]") return true;
+  if (Array.isArray(val)) {
+    return val.some((item) => containsUnkeyedRedaction(item));
+  }
+  if (val !== null && typeof val === "object") {
+    return Object.values(val).some((v) => containsUnkeyedRedaction(v));
+  }
+  return false;
+}
+
+function hasIndeterminateProtectedField(
+  diff: StateDiff,
+  protectedFields?: readonly string[],
+): boolean {
+  if (protectedFields && protectedFields.length > 0) {
+    return protectedFields.some(
+      (pf) =>
+        containsUnkeyedRedaction(resolveFieldPath(diff.before, pf)) ||
+        containsUnkeyedRedaction(resolveFieldPath(diff.after, pf)),
+    );
+  }
+
+  for (const snapshot of [diff.before, diff.after]) {
+    if (!snapshot) continue;
+    for (const [key, val] of Object.entries(snapshot)) {
+      if (IGNORED_INCIDENTAL_FIELDS.has(key)) continue;
+      if (containsUnkeyedRedaction(val)) return true;
+    }
+  }
+  return false;
+}
+
 function assertDistinctCleanRuns(
   run1: VerificationRunContext,
   run2: VerificationRunContext,
@@ -266,16 +320,37 @@ export class DeterministicVerifier {
     rule: AccessRule,
     ctx: VerificationRunContext,
   ): Promise<VerificationRunResult> {
-    const matrix = this.planner.planOwnerOnlyMatrix(
-      rule,
-      ctx.aliceResource,
-      ctx.bobResource,
-      {
-        nonexistentId: ctx.nonexistentId,
-        aliceControlResource: ctx.aliceControlResource,
-        updatePayloads: ctx.updatePayloads,
-      },
-    );
+    let matrix: readonly VerificationCaseSpec[];
+    try {
+      matrix = this.planner.planOwnerOnlyMatrix(
+        rule,
+        ctx.aliceResource,
+        ctx.bobResource,
+        {
+          nonexistentId: ctx.nonexistentId,
+          aliceControlResource: ctx.aliceControlResource,
+          updatePayloads: ctx.updatePayloads,
+        },
+      );
+    } catch (err) {
+      if (
+        err instanceof AttackEngineError &&
+        err.code === "INVALID_CONFIG" &&
+        rule.action === "update"
+      ) {
+        return {
+          runId: ctx.runId,
+          verdict: "INCONCLUSIVE",
+          diagnosticReason: err.message,
+          canaryMatched: false,
+          matchedCanaries: [],
+          aliceResourceId: ctx.aliceResource.resourceId,
+          bobResourceId: ctx.bobResource.resourceId,
+          cases: [],
+        };
+      }
+      throw err;
+    }
 
     if (
       (rule.action === "update" || rule.action === "delete") &&
@@ -549,6 +624,21 @@ export class DeterministicVerifier {
         diagnosticReason: rule.approved
           ? `Bob modified Alice's protected fields (${(stateDiff.changedFields ?? []).join(", ")})`
           : "Unauthorized update reproduced in database, but access rule is not approved",
+        canaryMatched: false,
+        matchedCanaries: [],
+        aliceResourceId: ctx.aliceResource.resourceId,
+        bobResourceId: ctx.bobResource.resourceId,
+        cases: executedCases,
+        stateDiff,
+      };
+    }
+
+    if (hasIndeterminateProtectedField(stateDiff, rule.protectedFields)) {
+      return {
+        runId: ctx.runId,
+        verdict: "INCONCLUSIVE",
+        diagnosticReason:
+          "Protected sensitive field(s) were redacted without an HMAC-SHA256 tag; state change cannot be determined",
         canaryMatched: false,
         matchedCanaries: [],
         aliceResourceId: ctx.aliceResource.resourceId,

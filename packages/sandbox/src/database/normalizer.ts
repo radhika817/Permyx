@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import type { StateDiff } from "@permyx/shared";
 import { SandboxError } from "../sandbox/sandbox-types.js";
 
@@ -18,11 +19,28 @@ export interface MongoStateComparison {
   readonly changedFields: readonly string[];
 }
 
+function hmacTagValue(raw: unknown, hmacKey: Uint8Array): string {
+  const normalized = normalizeMongoValue(raw, hmacKey);
+  const serialized =
+    normalized === null || normalized === undefined
+      ? String(normalized)
+      : typeof normalized === "object"
+        ? JSON.stringify(normalized)
+        : `${typeof normalized}:${String(normalized)}`;
+  const tag = createHmac("sha256", hmacKey).update(serialized).digest("hex");
+  return `[HMAC-SHA256:${tag}]`;
+}
+
 /**
  * Deterministically normalizes BSON/EJSON values (ObjectId, Date, nested objects,
  * arrays, null vs missing fields, numbers vs strings) and redacts sensitive keys.
+ * When `hmacKey` is provided, sensitive keys are replaced with a per-run HMAC-SHA256
+ * tag so state changes can be detected without exposing raw values.
  */
-export function normalizeMongoValue(value: unknown): unknown {
+export function normalizeMongoValue(
+  value: unknown,
+  hmacKey?: Uint8Array,
+): unknown {
   if (value === null || value === undefined) {
     return value === undefined ? undefined : null;
   }
@@ -33,7 +51,7 @@ export function normalizeMongoValue(value: unknown): unknown {
 
   if (Array.isArray(value)) {
     return value.map((item) => {
-      const normalized = normalizeMongoValue(item);
+      const normalized = normalizeMongoValue(item, hmacKey);
       return normalized === undefined ? null : normalized;
     });
   }
@@ -89,9 +107,9 @@ export function normalizeMongoValue(value: unknown): unknown {
       const raw = obj[key];
       if (raw === undefined) continue;
       if (SENSITIVE_KEY_PATTERN.test(key)) {
-        out[key] = REDACTED_VALUE;
+        out[key] = hmacKey ? hmacTagValue(raw, hmacKey) : REDACTED_VALUE;
       } else {
-        const normalized = normalizeMongoValue(raw);
+        const normalized = normalizeMongoValue(raw, hmacKey);
         if (normalized !== undefined) {
           out[key] = normalized;
         }
@@ -119,6 +137,7 @@ export function normalizeMongoValue(value: unknown): unknown {
  */
 export function normalizeMongoDocument(
   doc: unknown,
+  hmacKey?: Uint8Array,
 ): Readonly<Record<string, unknown>> | null {
   if (doc === null || doc === undefined) {
     return null;
@@ -129,7 +148,7 @@ export function normalizeMongoDocument(
       "Document snapshot must be a plain object or null",
     );
   }
-  return normalizeMongoValue(doc) as Readonly<Record<string, unknown>>;
+  return normalizeMongoValue(doc, hmacKey) as Readonly<Record<string, unknown>>;
 }
 
 function collectChangedFields(

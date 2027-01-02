@@ -118,14 +118,14 @@ export function computeStateDiff(
     beforeRaw === null
       ? null
       : (canonicalizeSnapshotValue(beforeRaw) as Readonly<
-        Record<string, unknown>
-      >);
+          Record<string, unknown>
+        >);
   const after =
     afterRaw === null
       ? null
       : (canonicalizeSnapshotValue(afterRaw) as Readonly<
-        Record<string, unknown>
-      >);
+          Record<string, unknown>
+        >);
 
   const deleted = before !== null && after === null;
   const changedFields = collectChangedFields(before, after);

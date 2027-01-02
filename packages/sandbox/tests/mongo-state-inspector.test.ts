@@ -269,5 +269,41 @@ describe("MongoStateInspector & deterministic normalization", () => {
       normalizeMongoDocument(JSON.parse('{"__proto__":{"polluted":true}}')),
     ).toThrowError(/disallowed key/);
   });
+
+  it("tags sensitive-named fields with per-run HMAC-SHA256 in MongoStateInspector without exposing raw values", async () => {
+    const makeInspector = () =>
+      createMockInspector(() => ({
+        stdout: JSON.stringify({
+          status: "OK",
+          count: 1,
+          docs: [
+            {
+              _id: "p1",
+              ownerId: "alice",
+              apiKey: "super-secret-api-key-1",
+              token: "tok-1",
+            },
+          ],
+        }),
+        stderr: "",
+        exitCode: 0,
+      }));
+
+    const inspector1 = makeInspector();
+    const snap1a = await inspector1.snapshotResource("project", "p1");
+    const snap1b = await inspector1.snapshotResource("project", "p1");
+
+    // Same key in same inspector produces identical HMAC tags
+    expect(snap1a?.apiKey).toMatch(/^\[HMAC-SHA256:[0-9a-f]{64}\]$/);
+    expect(snap1a?.apiKey).toBe(snap1b?.apiKey);
+    expect(JSON.stringify(snap1a)).not.toContain("super-secret-api-key-1");
+    expect(JSON.stringify(snap1a)).not.toContain("tok-1");
+
+    // Different inspector (different per-run random key) produces different HMAC tag
+    const inspector2 = makeInspector();
+    const snap2 = await inspector2.snapshotResource("project", "p1");
+    expect(snap2?.apiKey).toMatch(/^\[HMAC-SHA256:[0-9a-f]{64}\]$/);
+    expect(snap2?.apiKey).not.toBe(snap1a?.apiKey);
+  });
 });
 

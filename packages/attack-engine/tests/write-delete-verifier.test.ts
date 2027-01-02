@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   ControlledHttpExecutor,
   DeterministicVerifier,
+  TestMatrixPlanner,
   generateCanary,
   type SeededResource,
   type SessionProvider,
@@ -180,9 +181,9 @@ function makeUpdateRunFactory(
 
         const body = chunks.length
           ? (JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<
-              string,
-              unknown
-            >)
+            string,
+            unknown
+          >)
           : {};
 
         if (doc.ownerId === actor) {
@@ -226,17 +227,17 @@ function makeUpdateRunFactory(
     const stateInspector: StateInspector | undefined = behavior.omitStateInspector
       ? undefined
       : {
-          async snapshotResource(_name, resourceId) {
-            if (behavior.failPostAttackSnapshot && resourceId === aliceId) {
-              attackSnapshotCalls += 1;
-              if (attackSnapshotCalls >= 3) {
-                throw new Error("Simulated snapshot failure");
-              }
+        async snapshotResource(_name, resourceId) {
+          if (behavior.failPostAttackSnapshot && resourceId === aliceId) {
+            attackSnapshotCalls += 1;
+            if (attackSnapshotCalls >= 3) {
+              throw new Error("Simulated snapshot failure");
             }
-            const row = db.get(resourceId);
-            return row ? { ...row } : null;
-          },
-        };
+          }
+          const row = db.get(resourceId);
+          return row ? { ...row } : null;
+        },
+      };
 
     const aliceResource: SeededResource = {
       resourceName: "project",
@@ -257,6 +258,11 @@ function makeUpdateRunFactory(
       aliceResource,
       bobResource,
       stateInspector,
+      updatePayloads: {
+        aliceOwn: { title: "permyx-alice-control-update" },
+        bobOwn: { title: "permyx-bob-control-update" },
+        bobOnAlice: { title: "permyx-bob-unauthorized-update" },
+      },
     };
   };
 }
@@ -339,17 +345,17 @@ function makeDeleteRunFactory(
     const stateInspector: StateInspector | undefined = behavior.omitStateInspector
       ? undefined
       : {
-          async snapshotResource(_name, resourceId) {
-            if (behavior.failPostAttackSnapshot && resourceId === aliceId) {
-              snapshotCount += 1;
-              if (snapshotCount >= 3) {
-                throw new Error("Simulated delete snapshot failure");
-              }
+        async snapshotResource(_name, resourceId) {
+          if (behavior.failPostAttackSnapshot && resourceId === aliceId) {
+            snapshotCount += 1;
+            if (snapshotCount >= 3) {
+              throw new Error("Simulated delete snapshot failure");
             }
-            const row = db.get(resourceId);
-            return row ? { ...row } : null;
-          },
-        };
+          }
+          const row = db.get(resourceId);
+          return row ? { ...row } : null;
+        },
+      };
 
     return {
       runId,
@@ -516,6 +522,7 @@ describe("DeterministicVerifier write & delete verification", () => {
         aliceResource: { resourceName: "project", owner: "alice", resourceId: aliceId, canaries: [generateCanary("alice")] },
         aliceControlResource: { resourceName: "project", owner: "alice", resourceId: aliceCtrlId, canaries: [generateCanary("alice-ctrl")] },
         bobResource: { resourceName: "project", owner: "bob", resourceId: bobId, canaries: [generateCanary("bob")] },
+        updatePayloads: { bobOnAlice: { title: "Tampered" } },
         stateInspector: {
           async snapshotResource(_name, resourceId) {
             const row = db.get(resourceId);
@@ -591,6 +598,7 @@ describe("DeterministicVerifier write & delete verification", () => {
         aliceResource: { resourceName: "project", owner: "alice", resourceId: aliceId, canaries: [generateCanary("alice")] },
         aliceControlResource: { resourceName: "project", owner: "alice", resourceId: aliceCtrlId, canaries: [generateCanary("alice-ctrl")] },
         bobResource: { resourceName: "project", owner: "bob", resourceId: bobId, canaries: [generateCanary("bob")] },
+        updatePayloads: { bobOnAlice: { title: "Tampered" } },
         stateInspector: {
           async snapshotResource(_name, resourceId) {
             const row = db.get(resourceId);
@@ -685,6 +693,7 @@ describe("DeterministicVerifier write & delete verification", () => {
         aliceResource: { resourceName: "project", owner: "alice", resourceId: aliceId, canaries: [generateCanary("alice")] },
         aliceControlResource: { resourceName: "project", owner: "alice", resourceId: aliceCtrlId, canaries: [generateCanary("alice-ctrl")] },
         bobResource: { resourceName: "project", owner: "bob", resourceId: bobId, canaries: [generateCanary("bob")] },
+        updatePayloads: { bobOnAlice: { title: "Tampered" } },
         stateInspector: {
           async snapshotResource(_name, resourceId) {
             const row = db.get(resourceId);
@@ -771,6 +780,7 @@ describe("DeterministicVerifier write & delete verification", () => {
         aliceResource: { resourceName: "project", owner: "alice", resourceId: aliceId, canaries: [generateCanary("alice")] },
         aliceControlResource: { resourceName: "project", owner: "alice", resourceId: aliceCtrlId, canaries: [generateCanary("alice-ctrl")] },
         bobResource: { resourceName: "project", owner: "bob", resourceId: bobId, canaries: [generateCanary("bob")] },
+        updatePayloads: { bobOnAlice: { title: "Tampered" } },
         stateInspector: {
           async snapshotResource(_name, resourceId) {
             const row = db.get(resourceId);
@@ -796,6 +806,161 @@ describe("DeterministicVerifier write & delete verification", () => {
     ]);
     expect(numToStr.verdict).toBe("CONFIRMED");
     expect(numToStr.runs[0]?.stateDiff?.changedFields).toEqual(["protectedVal"]);
+  });
+
+  it("A3: returns INCONCLUSIVE for redacted sensitive protectedFields without HMAC tags, and CONFIRMED when HMAC tags differ", async () => {
+    const { createHmac, randomBytes } = await import("node:crypto");
+
+    const makeSensitiveRun = (
+      runId: string,
+      mode: "redacted-no-hmac" | "hmac-mutated",
+    ): VerificationRunFactory => async () => {
+      const aliceId = `alice-sec-${runId}`;
+      const aliceCtrlId = `alice-secc-${runId}`;
+      const bobId = `bob-sec-${runId}`;
+      const perRunHmacKey = randomBytes(32);
+
+      const db = new Map<string, Record<string, unknown>>([
+        [aliceId, { _id: aliceId, ownerId: "alice", apiKey: "raw-alice-secret-1" }],
+        [aliceCtrlId, { _id: aliceCtrlId, ownerId: "alice", apiKey: "raw-alice-ctrl-1" }],
+        [bobId, { _id: bobId, ownerId: "bob", apiKey: "raw-bob-secret-1" }],
+      ]);
+
+      const { port } = await startServer((req, res) => {
+        req.resume();
+        req.on("end", () => {
+          const auth = req.headers.authorization;
+          const actor =
+            auth === "Bearer wd-alice-secret"
+              ? "alice"
+              : auth === "Bearer wd-bob-secret"
+                ? "bob"
+                : "anonymous";
+          if (actor === "anonymous") {
+            res.writeHead(401);
+            res.end();
+            return;
+          }
+          const id = req.url?.split("/").pop() ?? "";
+          const doc = db.get(id);
+          if (!doc) {
+            res.writeHead(404);
+            res.end();
+            return;
+          }
+          if (doc.ownerId === actor) {
+            db.set(id, { ...doc, apiKey: `raw-${actor}-rotated-${runId}` });
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true }));
+            return;
+          }
+          // Bob attacks Alice's apiKey
+          db.set(id, { ...doc, apiKey: `raw-attacker-overwritten-${runId}` });
+          if (mode === "redacted-no-hmac") {
+            res.writeHead(403, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: "Forbidden" }));
+          } else {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true }));
+          }
+        });
+      });
+
+      const executor = new ControlledHttpExecutor(makeSandbox(port), {
+        sessionProvider: makeSessions(),
+      });
+      activeExecutors.push(executor);
+
+      return {
+        runId,
+        executor,
+        aliceResource: { resourceName: "project", owner: "alice", resourceId: aliceId, canaries: [generateCanary("alice")] },
+        aliceControlResource: { resourceName: "project", owner: "alice", resourceId: aliceCtrlId, canaries: [generateCanary("alice-ctrl")] },
+        bobResource: { resourceName: "project", owner: "bob", resourceId: bobId, canaries: [generateCanary("bob")] },
+        updatePayloads: { bobOnAlice: { apiKey: "rotated" } },
+        stateInspector: {
+          async snapshotResource(_name, resourceId) {
+            const row = db.get(resourceId);
+            if (!row) return null;
+            if (mode === "redacted-no-hmac") {
+              return { ...row, apiKey: "[REDACTED]" };
+            }
+            const tag = createHmac("sha256", perRunHmacKey)
+              .update(String(row.apiKey))
+              .digest("hex");
+            return { ...row, apiKey: `[HMAC-SHA256:${tag}]` };
+          },
+        },
+      };
+    };
+
+    const verifier = new DeterministicVerifier();
+    const rule = makeUpdateRule({ protectedFields: ["apiKey"] });
+
+    const indeterminate = await verifier.verifyRule(rule, [
+      makeSensitiveRun("ind-1", "redacted-no-hmac"),
+      makeSensitiveRun("ind-2", "redacted-no-hmac"),
+    ]);
+    expect(indeterminate.verdict).toBe("INCONCLUSIVE");
+
+    const confirmed = await verifier.verifyRule(rule, [
+      makeSensitiveRun("hmac-1", "hmac-mutated"),
+      makeSensitiveRun("hmac-2", "hmac-mutated"),
+    ]);
+    expect(confirmed.verdict).toBe("CONFIRMED");
+    expect(JSON.stringify(confirmed)).not.toContain("raw-alice-secret-1");
+    expect(JSON.stringify(confirmed)).not.toContain("raw-attacker-overwritten");
+  });
+
+  it("A4: rejects missing or empty updatePayloads in TestMatrixPlanner and returns INCONCLUSIVE in DeterministicVerifier", async () => {
+    const planner = new TestMatrixPlanner();
+    const rule = makeUpdateRule();
+    const aliceRes: SeededResource = {
+      resourceName: "project",
+      owner: "alice",
+      resourceId: "a1",
+      canaries: [generateCanary("a")],
+    };
+    const bobRes: SeededResource = {
+      resourceName: "project",
+      owner: "bob",
+      resourceId: "b1",
+      canaries: [generateCanary("b")],
+    };
+
+    expect(() => planner.planOwnerOnlyMatrix(rule, aliceRes, bobRes)).toThrowError(
+      /updatePayloads\.bobOnAlice/,
+    );
+    expect(() =>
+      planner.planOwnerOnlyMatrix(rule, aliceRes, bobRes, {
+        updatePayloads: { bobOnAlice: {} },
+      }),
+    ).toThrowError(/updatePayloads\.bobOnAlice/);
+
+    const verifier = new DeterministicVerifier();
+    const makeMissingPayloadRun = (runId: string): VerificationRunFactory => async () => {
+      const { port } = await startServer((_req, res) => {
+        res.writeHead(200);
+        res.end();
+      });
+      const executor = new ControlledHttpExecutor(makeSandbox(port), {
+        sessionProvider: makeSessions(),
+      });
+      activeExecutors.push(executor);
+      return {
+        runId,
+        executor,
+        aliceResource: { resourceName: "project", owner: "alice", resourceId: `a-${runId}`, canaries: [generateCanary("a")] },
+        bobResource: { resourceName: "project", owner: "bob", resourceId: `b-${runId}`, canaries: [generateCanary("b")] },
+        stateInspector: { async snapshotResource() { return { _id: "x" }; } },
+      };
+    };
+
+    const finding = await verifier.verifyRule(rule, [
+      makeMissingPayloadRun("mp-1"),
+      makeMissingPayloadRun("mp-2"),
+    ]);
+    expect(finding.verdict).toBe("INCONCLUSIVE");
   });
 });
 

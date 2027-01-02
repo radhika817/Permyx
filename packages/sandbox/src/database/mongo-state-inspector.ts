@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { DockerClient } from "../docker/docker-client.js";
 import { SandboxError, type SandboxInstance } from "../sandbox/sandbox-types.js";
 import {
@@ -128,6 +129,7 @@ export class MongoStateInspector {
   private readonly databaseName: string;
   private readonly dbServiceName: string;
   private readonly queryTimeoutMs: number;
+  private readonly hmacKey: Buffer;
 
   constructor(options: MongoStateInspectorOptions) {
     if (options.sandbox.state !== "READY") {
@@ -158,6 +160,7 @@ export class MongoStateInspector {
     this.dbServiceName = options.dbServiceName ?? DEFAULT_FIXTURE_DB_SERVICE;
     this.queryTimeoutMs =
       options.queryTimeoutMs ?? DEFAULT_MONGO_QUERY_TIMEOUT_MS;
+    this.hmacKey = randomBytes(32);
   }
 
   /**
@@ -269,7 +272,7 @@ export class MongoStateInspector {
       return null;
     }
 
-    return normalizeMongoDocument(payload.docs[0]);
+    return normalizeMongoDocument(payload.docs[0], this.hmacKey);
   }
 
   /**

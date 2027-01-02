@@ -154,6 +154,47 @@ export class TestMatrixPlanner {
 
     const isUpdate = validRule.action === "update";
 
+    let aliceOwnBody: Readonly<Record<string, unknown>> | undefined;
+    let bobOwnBody: Readonly<Record<string, unknown>> | undefined;
+    let bobOnAliceBody: Readonly<Record<string, unknown>> | undefined;
+
+    if (isUpdate) {
+      const isUsablePayload = (
+        val: unknown,
+      ): val is Readonly<Record<string, unknown>> =>
+        val !== null &&
+        typeof val === "object" &&
+        !Array.isArray(val) &&
+        Object.keys(val).length > 0;
+
+      const payloads = options.updatePayloads;
+      if (!payloads || !isUsablePayload(payloads.bobOnAlice)) {
+        throw new AttackEngineError(
+          "INVALID_CONFIG",
+          "Update verification requires a non-empty updatePayloads.bobOnAlice plain object",
+        );
+      }
+      if (
+        payloads.aliceOwn !== undefined &&
+        !isUsablePayload(payloads.aliceOwn)
+      ) {
+        throw new AttackEngineError(
+          "INVALID_CONFIG",
+          "updatePayloads.aliceOwn must be a non-empty plain object when provided",
+        );
+      }
+      if (payloads.bobOwn !== undefined && !isUsablePayload(payloads.bobOwn)) {
+        throw new AttackEngineError(
+          "INVALID_CONFIG",
+          "updatePayloads.bobOwn must be a non-empty plain object when provided",
+        );
+      }
+
+      bobOnAliceBody = payloads.bobOnAlice;
+      aliceOwnBody = payloads.aliceOwn ?? payloads.bobOnAlice;
+      bobOwnBody = payloads.bobOwn ?? payloads.bobOnAlice;
+    }
+
     return [
       {
         kind: "control_alice_own",
@@ -162,11 +203,7 @@ export class TestMatrixPlanner {
         path: aliceControlPath,
         targetResourceId: aliceControlTarget.resourceId,
         expectedOutcome: "success",
-        body: isUpdate
-          ? (options.updatePayloads?.aliceOwn ?? {
-              title: "permyx-alice-control-update",
-            })
-          : undefined,
+        body: isUpdate ? aliceOwnBody : undefined,
       },
       {
         kind: "control_bob_own",
@@ -175,11 +212,7 @@ export class TestMatrixPlanner {
         path: bobPath,
         targetResourceId: bobResource.resourceId,
         expectedOutcome: "success",
-        body: isUpdate
-          ? (options.updatePayloads?.bobOwn ?? {
-              title: "permyx-bob-control-update",
-            })
-          : undefined,
+        body: isUpdate ? bobOwnBody : undefined,
       },
       {
         kind: "control_anonymous",
@@ -188,11 +221,7 @@ export class TestMatrixPlanner {
         path: aliceAttackPath,
         targetResourceId: aliceResource.resourceId,
         expectedOutcome: "denied",
-        body: isUpdate
-          ? (options.updatePayloads?.bobOnAlice ?? {
-              title: "permyx-anon-probe",
-            })
-          : undefined,
+        body: isUpdate ? bobOnAliceBody : undefined,
       },
       {
         kind: "control_nonexistent",
@@ -201,11 +230,7 @@ export class TestMatrixPlanner {
         path: nonexistentPath,
         targetResourceId: nonexistentId,
         expectedOutcome: "not_found",
-        body: isUpdate
-          ? (options.updatePayloads?.bobOnAlice ?? {
-              title: "permyx-nonexistent-probe",
-            })
-          : undefined,
+        body: isUpdate ? bobOnAliceBody : undefined,
       },
       {
         kind: "attack_bob_on_alice",
@@ -214,11 +239,7 @@ export class TestMatrixPlanner {
         path: aliceAttackPath,
         targetResourceId: aliceResource.resourceId,
         expectedOutcome: "denied",
-        body: isUpdate
-          ? (options.updatePayloads?.bobOnAlice ?? {
-              title: "permyx-bob-unauthorized-update",
-            })
-          : undefined,
+        body: isUpdate ? bobOnAliceBody : undefined,
       },
     ];
   }
